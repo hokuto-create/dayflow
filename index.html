@@ -33,7 +33,7 @@
   // 公開中の index.html を取り直して版が違えば、版をクエリに付けて読み込み直す。
   // 起動時とアプリに戻ってきたとき（visibilitychange）だけ確認し、編集の途中では再読み込みしない。
   // クラウド同期の送信待ち（window.__dayflowPushPending）があるときは、変更が消えないよう見送る。
-  const APP_VERSION = '20261128-1';
+  const APP_VERSION = '20261128-2';
   async function checkUpdate() {
     try {
       if (window.__dayflowPushPending) return;
@@ -851,7 +851,8 @@ const CPA_LECTURE_MINUTES = 180;
 // 作り直しの版。内容を変えたら上げる（未実行・旧版の端末で一度だけ作り直しが走る）。
 // 版3→4 は講義の開始日の変更だけなので、版3の端末は作り直さず講義の予定だけ並べ直す。
 // 版4→5 は財理の上級講義に第23回を足すだけなので、作り直さず足りない回を追加して予定に入れる。
-const CPA_REBUILD_VERSION = 20;
+const CPA_REBUILD_VERSION = 21;
+// 版20→21 は監査論の講義の回ごとに web確認問題（授業の直後）を足す（足りない項目だけを追加。受講済みの回は今日の予定にも入れる）。
 // 版19→20 は企業法の講義の受講期限（11月末）をなくす（講義TODOの deadline を消す）。
 // 版18→19 は企業法を月水金（11/9の週だけ金曜でなく土曜）に変えるので、未受講の企業法の講義の予定だけ並べ直す。
 // 版17→18 は講義で登録した「復習したい例題」の予定のタイトルに科目名を入れる（「復習: 企業法 入門 例題2-3」）。
@@ -1033,19 +1034,23 @@ const CPA_MGMT_TRAININGS = [
 // 企業法は講義の回ごとに、授業の直後にweb確認問題（一問一答のwebページ）、翌日に短答問題集を解く。
 // 対応表の各回のミニテストの後ろに足し、対応表に無い回（上級講義など）も講義の回数どおりに足す。
 const CPA_LAW_PER_LECTURE = ["web確認問題", "短答問題集"];
-function withLawPerLecture(table) {
-  const law = CPA_LECTURE_SUBJECTS.find(x => x.id === "s_law");
+// 監査論も講義の回ごとに、授業の直後にweb確認問題を解く（入門・上級講義の全回）。
+const CPA_AUDIT_PER_LECTURE = ["web確認問題"];
+// 講義の回ごとの項目（perItems）を、その科目の全区分・全回に足す（ミニテストの後ろ、ほかの項目の前）
+function withPerLecture(sid, perItems, table) {
+  const subj = CPA_LECTURE_SUBJECTS.find(x => x.id === sid);
   const out = [];
-  law.sections.forEach(sec => {
+  subj.sections.forEach(sec => {
     for (let n = 1; n <= sec.count; n++) {
       const row = table.find(([t, no]) => t === sec.title && no === n);
       const items = row ? row[2] : [];
       const minis = items.filter(x => /^ミニテスト/.test(x));
-      out.push([sec.title, n, [...minis, ...CPA_LAW_PER_LECTURE, ...items.filter(x => !/^ミニテスト/.test(x))]]);
+      out.push([sec.title, n, [...minis, ...perItems, ...items.filter(x => !/^ミニテスト/.test(x))]]);
     }
   });
   return out;
 }
+const withLawPerLecture = table => withPerLecture("s_law", CPA_LAW_PER_LECTURE, table);
 // 企業法のトレーニング: 講義ごとのweb確認問題・短答問題集（withLawPerLecture で足す）とミニテストだけ。
 // テキストの小単元ごとの復習は出さない（版13で廃止）。
 // 各回の先頭のミニテストは進度表のミニテスト欄（配布のみ）のとおり: 第2〜19回の最初に第1〜18回を解く。
@@ -1071,12 +1076,13 @@ const CPA_LAW_TRAININGS = withLawPerLecture([
 ]);
 // 監査論のミニテスト（入門）。進度表では第1〜4回の内容に第1〜4回のミニテストがあり、
 // ほかの科目と同じく次の回の最初（第2〜5回の講義の直前）に解く。
-const CPA_AUDIT_TRAININGS = [
+// 講義の回ごとのweb確認問題（授業の直後）は withPerLecture で全回に足す（版21）。
+const CPA_AUDIT_TRAININGS = withPerLecture("s_audit", CPA_AUDIT_PER_LECTURE, [
   ["入門", 2, ["ミニテスト①"]],
   ["入門", 3, ["ミニテスト②"]],
   ["入門", 4, ["ミニテスト③"]],
   ["入門", 5, ["ミニテスト④"]]
-];
+]);
 // 科目ごとのトレーニング（理論科目は小単元の復習）対応表
 const CPA_TRAININGS = [["s_calc", CPA_CALC_TRAININGS], ["s_mgmt", CPA_MGMT_TRAININGS], ["s_law", CPA_LAW_TRAININGS], ["s_audit", CPA_AUDIT_TRAININGS]];
 // 受講してから1回目をやるまでの日数（計算科目は当日、理論科目の小単元の復習は翌日）
@@ -1089,10 +1095,14 @@ function cpaTrainingDelay(t) {
 }
 // 予定のタイトルに使う問題名。ミニテストは区分ごとに①から振り直されるので区分名を、
 // 回ごとのweb確認問題・短答問題集はどの回の範囲かが分かるように回を付ける。
-function cpaTrainingProblem(secTitle, n, item) {
+function cpaTrainingProblem(secTitle, n, item, sid) {
   if (/^ミニテスト/.test(item)) return `${secTitle} ${item}`;
-  // 企業法は入門基礎マスターだけなので区分名もかっこも付けない（「web確認問題 第N回」）
-  if (CPA_LAW_PER_LECTURE.includes(item)) return `${item} 第${n}回`;
+  if (CPA_LAW_PER_LECTURE.includes(item) || CPA_AUDIT_PER_LECTURE.includes(item)) {
+    // 企業法は入門基礎マスターだけなので区分名もかっこも付けない（「web確認問題 第N回」）。
+    // 監査論は入門・上級講義があるので区分名を付ける（「web確認問題 入門 第N回」「web確認問題 上級講義 第N回」）
+    const subj = CPA_LECTURE_SUBJECTS.find(x => x.id === sid);
+    return subj && subj.sections.length > 1 ? `${item} ${secTitle} 第${n}回` : `${item} 第${n}回`;
+  }
   return item;
 }
 const CPA_TRAINING_MINUTES = 15; // トレーニング・ミニテスト1問の目安（分）
@@ -1223,7 +1233,7 @@ function buildCpaTrainingTodos(todos, onlySubjects) {
     out.push({ id: pid, subjectId: sid, text: secTitle === "Web補講" ? secTitle : `${secTitle} 第${n}回`,
       minutes: null, status: "unwatched", done: false, track: "training", createdAt: ++seq });
     items.forEach(item => {
-      const problem = cpaTrainingProblem(secTitle, n, item);
+      const problem = cpaTrainingProblem(secTitle, n, item, sid);
       const init = CPA_INITIAL_RESULTS.find(([s2, sec, no, it]) => s2 === sid && sec === secTitle && no === n && it === item);
       const r = init ? srApply(0, init[4], CPA_INITIAL_RESULT_DATE) : null;
       out.push({ id: genId(), subjectId: sid, parentId: pid, text: item, problem,
@@ -1284,7 +1294,7 @@ function missingCpaTrainingTodos(todos) {
       const kids = all().filter(t => t.parentId === parent.id);
       const firstSeq = kids.reduce((m, t) => Math.min(m, t.createdAt || 0), (parent.createdAt || 0) + 1);
       out.push({ id: genId(), subjectId: sid, parentId: parent.id, text: item,
-        problem: cpaTrainingProblem(secTitle, n, item),
+        problem: cpaTrainingProblem(secTitle, n, item, sid),
         minutes: CPA_TRAINING_MINUTES, track: "training", status: "unwatched", done: false,
         lectureTodoId: lec ? lec.id : null,
         // 対応表で前にある項目（ミニテストは先頭）が先に並ぶようにする
@@ -1327,8 +1337,9 @@ function trainingTasksForLecture(lectureTodoId, subjectTodos, tasks, date, lectu
 function describeLectureTrainings(newTr, lectureDate, subjectTodos) {
   const label = (list) => {
     const todos = list.map(x => subjectTodos.find(t => t.id === x.subjectTodoId) || {});
-    const named = CPA_LAW_PER_LECTURE.filter(nm => todos.some(t => t.text === nm));
-    const rest = todos.filter(t => !CPA_LAW_PER_LECTURE.includes(t.text));
+    const perLecture = [...new Set([...CPA_LAW_PER_LECTURE, ...CPA_AUDIT_PER_LECTURE])];
+    const named = perLecture.filter(nm => todos.some(t => t.text === nm));
+    const rest = todos.filter(t => !perLecture.includes(t.text));
     const restLabel = !rest.length ? null
       : CPA_TRAINING_DELAY[rest[0].subjectId] ? `この回で終わった小単元の復習 ${rest.length}件`
       : `この回のトレーニング ${rest.length}問`;
@@ -9619,20 +9630,22 @@ function App() {
     };
     // 版12: 企業法の一問一答・短答問題集を足し、もう受講した回の分は予定にも入れる
     //   （一問一答は今日・今日受講した講義のすぐ後ろ、短答問題集は明日）。
+    // 版21: 監査論のweb確認問題も同じく足す（受講済みの回の分は今日・今日受講した講義のすぐ後ろ）。
     //   ここで足した項目は addMissingTrainings では重複して足されない。
-    const scheduleLawPerLecture = () => {
-      const add = missingCpaTrainingTodos(subjectTodos);
+    //   足すのはその科目（sid）の分だけ（同じ実行で2科目を足しても、手元の一覧が古くて重複しないように）。
+    const schedulePerLecture = (sid, names) => {
+      const add = missingCpaTrainingTodos(subjectTodos).filter(t => t.subjectId === sid);
       if (!add.length) return;
       setSubjectTodos(prev => [...prev, ...add.filter(a => !prev.some(t => t.id === a.id))]);
       const today = todayStr();
       const all = [...subjectTodos, ...add];
       const newTasks = [];
-      add.filter(t => t.subjectId === "s_law" && CPA_LAW_PER_LECTURE.includes(t.text) && t.lectureTodoId)
+      add.filter(t => names.includes(t.text) && t.lectureTodoId)
         .forEach(t => {
           const lec = all.find(x => x.id === t.lectureTodoId);
           if (!lec || !lec.done || newTasks.some(x => x.lectureTodoId === lec.id)) return;
           const lecTask = tasks.find(x => x.isLecture && x.subjectTodoId === lec.id && x.done && x.date === today);
-          const items = add.filter(x => x.lectureTodoId === lec.id && CPA_LAW_PER_LECTURE.includes(x.text));
+          const items = add.filter(x => x.lectureTodoId === lec.id && names.includes(x.text));
           trainingTasksForLecture(lec.id, items, tasks, today, lecTask)
             .forEach(x => newTasks.push({ ...x, lectureTodoId: lec.id }));
         });
@@ -9684,7 +9697,8 @@ function App() {
       if (doneVersion < 20) clearLawDeadlines();
       if (doneVersion < 19) rescheduleLaw();
       if (doneVersion < 18) addSubjectToLectureExReviews();
-      if (doneVersion < 12) scheduleLawPerLecture();
+      if (doneVersion < 12) schedulePerLecture("s_law", CPA_LAW_PER_LECTURE);
+      if (doneVersion < 21) schedulePerLecture("s_audit", CPA_AUDIT_PER_LECTURE);
       if (doneVersion < 13) removeLawReviews();
       if (doneVersion < 17) renameLawQA();
       if (doneVersion < 15) removeLawAdv();
