@@ -33,7 +33,7 @@
   // 公開中の index.html を取り直して版が違えば、版をクエリに付けて読み込み直す。
   // 起動時とアプリに戻ってきたとき（visibilitychange）だけ確認し、編集の途中では再読み込みしない。
   // クラウド同期の送信待ち（window.__dayflowPushPending）があるときは、変更が消えないよう見送る。
-  const APP_VERSION = '20261128-2';
+  const APP_VERSION = '20261130-1';
   async function checkUpdate() {
     try {
       if (window.__dayflowPushPending) return;
@@ -851,7 +851,9 @@ const CPA_LECTURE_MINUTES = 180;
 // 作り直しの版。内容を変えたら上げる（未実行・旧版の端末で一度だけ作り直しが走る）。
 // 版3→4 は講義の開始日の変更だけなので、版3の端末は作り直さず講義の予定だけ並べ直す。
 // 版4→5 は財理の上級講義に第23回を足すだけなので、作り直さず足りない回を追加して予定に入れる。
-const CPA_REBUILD_VERSION = 21;
+const CPA_REBUILD_VERSION = 22;
+// 版21→22 は企業法・監査論の「web確認問題」を「短答要点問題集」に改め（名前だけ。解いた結果・復習ラダーはそのまま）、
+//   監査論の講義の回ごとに確認問題集（授業の直後）・短答問題集（翌日）を足す（足りない項目だけを追加。受講済みの回は予定にも入れる）。
 // 版20→21 は監査論の講義の回ごとに web確認問題（授業の直後）を足す（足りない項目だけを追加。受講済みの回は今日の予定にも入れる）。
 // 版19→20 は企業法の講義の受講期限（11月末）をなくす（講義TODOの deadline を消す）。
 // 版18→19 は企業法を月水金（11/9の週だけ金曜でなく土曜）に変えるので、未受講の企業法の講義の予定だけ並べ直す。
@@ -1031,11 +1033,12 @@ const CPA_MGMT_TRAININGS = [
   ["上級講義", 10, ["トレ 9-4-4", "トレ 10-2-3", "トレ 10-3-1", "トレ 10-3-2", "トレ 10-3-3", "トレ 10-3-4"]],
   ["上級講義", 11, ["トレ 10-5-1", "トレ 10-5-2"]]
 ];
-// 企業法は講義の回ごとに、授業の直後にweb確認問題（一問一答のwebページ）、翌日に短答問題集を解く。
+// 企業法は講義の回ごとに、授業の直後に短答要点問題集（webページ。版22で web確認問題から改名）、翌日に短答問題集を解く。
 // 対応表の各回のミニテストの後ろに足し、対応表に無い回（上級講義など）も講義の回数どおりに足す。
-const CPA_LAW_PER_LECTURE = ["web確認問題", "短答問題集"];
-// 監査論も講義の回ごとに、授業の直後にweb確認問題を解く（入門・上級講義の全回）。
-const CPA_AUDIT_PER_LECTURE = ["web確認問題"];
+// 並びは webページ（kigyoho）と同じく、短答要点問題集が一番上。
+const CPA_LAW_PER_LECTURE = ["短答要点問題集", "短答問題集"];
+// 監査論も講義の回ごとに、授業の直後に短答要点問題集・確認問題集、翌日に短答問題集を解く（入門・上級講義の全回。版22）。
+const CPA_AUDIT_PER_LECTURE = ["短答要点問題集", "確認問題集", "短答問題集"];
 // 講義の回ごとの項目（perItems）を、その科目の全区分・全回に足す（ミニテストの後ろ、ほかの項目の前）
 function withPerLecture(sid, perItems, table) {
   const subj = CPA_LECTURE_SUBJECTS.find(x => x.id === sid);
@@ -1087,8 +1090,8 @@ const CPA_AUDIT_TRAININGS = withPerLecture("s_audit", CPA_AUDIT_PER_LECTURE, [
 const CPA_TRAININGS = [["s_calc", CPA_CALC_TRAININGS], ["s_mgmt", CPA_MGMT_TRAININGS], ["s_law", CPA_LAW_TRAININGS], ["s_audit", CPA_AUDIT_TRAININGS]];
 // 受講してから1回目をやるまでの日数（計算科目は当日、理論科目の小単元の復習は翌日）
 const CPA_TRAINING_DELAY = { s_law: 1, s_theory: 1, s_audit: 1 };
-// 項目ごとの日数（科目の日数より優先）: web確認問題は授業の直後、短答問題集は翌日
-const CPA_ITEM_DELAY = [[/^web確認問題/, 0], [/^短答問題集/, 1]];
+// 項目ごとの日数（科目の日数より優先）: 短答要点問題集・確認問題集（と旧名の web確認問題）は授業の直後、短答問題集は翌日
+const CPA_ITEM_DELAY = [[/^(短答要点問題集|確認問題集|web確認問題)/, 0], [/^短答問題集/, 1]];
 function cpaTrainingDelay(t) {
   const hit = CPA_ITEM_DELAY.find(([re]) => re.test(t.text || ""));
   return hit ? hit[1] : (CPA_TRAINING_DELAY[t.subjectId] || 0);
@@ -1098,8 +1101,8 @@ function cpaTrainingDelay(t) {
 function cpaTrainingProblem(secTitle, n, item, sid) {
   if (/^ミニテスト/.test(item)) return `${secTitle} ${item}`;
   if (CPA_LAW_PER_LECTURE.includes(item) || CPA_AUDIT_PER_LECTURE.includes(item)) {
-    // 企業法は入門基礎マスターだけなので区分名もかっこも付けない（「web確認問題 第N回」）。
-    // 監査論は入門・上級講義があるので区分名を付ける（「web確認問題 入門 第N回」「web確認問題 上級講義 第N回」）
+    // 企業法は入門基礎マスターだけなので区分名もかっこも付けない（「短答要点問題集 第N回」）。
+    // 監査論は入門・上級講義があるので区分名を付ける（「確認問題集 入門 第N回」「短答要点問題集 上級講義 第N回」）
     const subj = CPA_LECTURE_SUBJECTS.find(x => x.id === sid);
     return subj && subj.sections.length > 1 ? `${item} ${secTitle} 第${n}回` : `${item} 第${n}回`;
   }
@@ -1193,11 +1196,55 @@ function renameLawWebQA(subjectTodos, tasks) {
   return { subjectTodos: todosChanged ? todosOut : subjectTodos, tasks: tasksChanged ? tasksOut : tasks,
     changed: todosChanged || tasksChanged };
 }
-// 企業法のテキストの小単元ごとの復習（web確認問題・短答問題集・ミニテスト以外のトレーニング）を消す（既存データ用・冪等）。
+// 企業法・監査論の「web確認問題」を「短答要点問題集」に改める（版22。既存データ用・冪等）。webページ（kigyoho）が
+// 配られた問題集と短答要点問題集の形になったため。トレーニングTODO（text・problem）と、それに紐づく予定（復習を含む）の
+// タイトルを書き換える。名前だけを変え、ID・解いた結果・復習ラダーの段階・次の復習日はそのまま残す。
+// 企業法の「一問一答」は renameLawWebQA で「web確認問題」にしてから、これで「短答要点問題集」になる。
+function renameWebQAToYoten(subjectTodos, tasks) {
+  const OLD = "web確認問題", NEW = "短答要点問題集";
+  const isQA = t => (t.subjectId === "s_law" || t.subjectId === "s_audit") && t.track === "training" && t.parentId;
+  let todosChanged = false;
+  const todosOut = subjectTodos.map(t => {
+    if (!isQA(t) || t.text !== OLD) return t;
+    todosChanged = true;
+    return { ...t, text: NEW, problem: (t.problem || OLD).replace(OLD, NEW) };
+  });
+  // 紐づく予定のタイトル中の旧名を置き換える（TODOが他端末で改名済みで、予定だけ旧名の場合も直す）
+  const todoById = new Map(todosOut.map(t => [t.id, t]));
+  let tasksChanged = false;
+  const tasksOut = tasks.map(x => {
+    const td = x.subjectTodoId && todoById.get(x.subjectTodoId);
+    if (!td || !isQA(td) || td.text !== NEW || !(x.title || "").includes(OLD)) return x;
+    tasksChanged = true;
+    return { ...x, title: x.title.replace(OLD, NEW) };
+  });
+  return { subjectTodos: todosChanged ? todosOut : subjectTodos, tasks: tasksChanged ? tasksOut : tasks,
+    changed: todosChanged || tasksChanged };
+}
+// 企業法・監査論の回ごとのトレーニングを、対応表の順（ミニテスト → 短答要点問題集 → 確認問題集 → 短答問題集）に並べ直す
+//（版22。一覧は createdAt の順に並ぶので、createdAt だけを付け直す。後から足した項目が前に来てしまうのを直す。冪等）
+function orderPerLectureTrainings(todos) {
+  const patch = new Map();
+  [["s_law", CPA_LAW_TRAININGS], ["s_audit", CPA_AUDIT_TRAININGS]].forEach(([sid, table]) => table.forEach(([secTitle, n, items]) => {
+    const parent = todos.find(t => t.subjectId === sid && t.track === "training" && !t.parentId && t.text === `${secTitle} 第${n}回`);
+    if (!parent) return;
+    const kids = todos.filter(t => t.parentId === parent.id);
+    const inTable = items.map(it => kids.find(k => k.text === it)).filter(Boolean);
+    const rest = kids.filter(k => !inTable.includes(k)).sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+    const all = [...inTable, ...rest], step = Math.min(0.1, 0.45 / (all.length + 1));   // 次の回の入れ物（+0.5 以上）を越えない
+    all.forEach((k, i) => {
+      const c = (parent.createdAt || 0) + step * (i + 1);
+      if (k.createdAt !== c) patch.set(k.id, c);
+    });
+  }));
+  return patch.size ? todos.map(t => patch.has(t.id) ? { ...t, createdAt: patch.get(t.id) } : t) : todos;
+}
+// 企業法のテキストの小単元ごとの復習（短答要点問題集・短答問題集・ミニテスト以外のトレーニング）を消す（既存データ用・冪等）。
 // TODOと、それに紐づく未完了の予定（復習を含む）を外す。完了済みの予定は振り返り用に残す。
 function isLawTextReview(t) {
+  // 講義の回ごとの項目は、旧名（一問一答・web確認問題）のままでも小単元の復習として消さない
   return t.subjectId === "s_law" && t.track === "training" && t.parentId
-    && !CPA_LAW_PER_LECTURE.includes(t.text) && !/^ミニテスト/.test(t.text || "");
+    && !CPA_LAW_PER_LECTURE.includes(t.text) && !["一問一答", "web確認問題"].includes(t.text) && !/^ミニテスト/.test(t.text || "");
 }
 // 企業法の上級講義（講義TODO・トレーニングTODO）を消す（既存データ用・冪等）。未完了の予定も外し、完了済みは残す。
 function isLawAdvanced(t, todos) {
@@ -1268,8 +1315,9 @@ function fixCalcMiniLinks(todos) {
 // 対応表にあってまだ登録されていないトレーニング・ミニテストを作る（後から対応表を足したとき用・冪等）。
 // トレーニングが1つも無い科目はまとめて作り、ある科目は足りない項目（と回の入れ物）だけを足す。
 function missingCpaTrainingTodos(todos) {
-  // 管理会計の旧名（計算 x-x-x）・企業法の旧名（一問一答）のまま残っているTODOも、改名後の名前で既にあるものとして数える
-  todos = renameLawWebQA(renameMgmtTrainingLabels(todos, []).subjectTodos, []).subjectTodos;
+  // 管理会計の旧名（計算 x-x-x）・企業法の旧名（一問一答）・企業法と監査論の旧名（web確認問題）のまま残っているTODOも、
+  // 改名後の名前で既にあるものとして数える
+  todos = renameWebQAToYoten(renameLawWebQA(renameMgmtTrainingLabels(todos, []).subjectTodos, []).subjectTodos, []).subjectTodos;
   const missing = CPA_TRAININGS.map(([sid]) => sid)
     .filter(sid => !todos.some(t => t.subjectId === sid && t.track === "training" && t.lectureTodoId));
   const out = missing.length ? buildCpaTrainingTodos(todos, missing) : [];
@@ -9576,12 +9624,14 @@ function App() {
     if (syncEmail && syncStatus !== "synced") return; // 初回pullの完了を待つ
     mgmtRenameRef.current = true;
     const snapshotTodos = subjectTodos;
-    setSubjectTodos(prev => renameLawWebQA(renameMgmtTrainingLabels(prev, []).subjectTodos, []).subjectTodos);
+    setSubjectTodos(prev => renameWebQAToYoten(renameLawWebQA(renameMgmtTrainingLabels(prev, []).subjectTodos, []).subjectTodos, []).subjectTodos);
     setTasks(prev => {
       // 予定のタイトルは改名後のTODO（関数形式で最新を取れないので、手元の一覧を改名したもの）を元に直す
       const r = renameMgmtTrainingLabels(snapshotTodos, prev);
-      // 企業法の「一問一答」→「web確認問題」も同じく（名前だけ。解いた結果・復習ラダーはそのまま）
-      return renameLawWebQA(r.subjectTodos, r.tasks).tasks;
+      // 企業法の「一問一答」→「web確認問題」→（版22）企業法・監査論の「web確認問題」→「短答要点問題集」も同じく
+      //（名前だけ。解いた結果・復習ラダーはそのまま）
+      const r2 = renameLawWebQA(r.subjectTodos, r.tasks);
+      return renameWebQAToYoten(r2.subjectTodos, r2.tasks).tasks;
     });
   }, [syncEmail, syncStatus]);
 
@@ -9665,8 +9715,8 @@ function App() {
     };
     // 版14（版15で短答問題集も、版16・17でかっこも）: 企業法の一問一答の名前から「入門基礎マスター」を外す（TODOの問題名と予定のタイトル）
     const renameLawQA = () => {
-      const fix = x => (x || "").replace(/(一問一答|web確認問題|短答問題集)（入門基礎マスター (第\d+回)）/, "$1（$2）")
-        .replace(/(一問一答|web確認問題|短答問題集)（(第\d+回)）/, "$1 $2");
+      const fix = x => (x || "").replace(/(一問一答|web確認問題|短答要点問題集|短答問題集)（入門基礎マスター (第\d+回)）/, "$1（$2）")
+        .replace(/(一問一答|web確認問題|短答要点問題集|短答問題集)（(第\d+回)）/, "$1 $2");
       setSubjectTodos(prev => prev.map(t => t.subjectId === "s_law" && t.problem && fix(t.problem) !== t.problem ? { ...t, problem: fix(t.problem) } : t));
       setTasks(prev => prev.map(t => t.title && fix(t.title) !== t.title ? { ...t, title: fix(t.title) } : t));
     };
@@ -9699,12 +9749,16 @@ function App() {
       if (doneVersion < 18) addSubjectToLectureExReviews();
       if (doneVersion < 12) schedulePerLecture("s_law", CPA_LAW_PER_LECTURE);
       if (doneVersion < 21) schedulePerLecture("s_audit", CPA_AUDIT_PER_LECTURE);
+      // 版22: 監査論の確認問題集・短答問題集を足す（受講済みの回の分は、確認問題集は今日・今日受講した講義のすぐ後ろ、短答問題集は明日）
+      else if (doneVersion < 22) schedulePerLecture("s_audit", ["確認問題集", "短答問題集"]);
       if (doneVersion < 13) removeLawReviews();
       if (doneVersion < 17) renameLawQA();
       if (doneVersion < 15) removeLawAdv();
       addMissingTrainings();
       applyInitialResults();
       fixMiniLinks();
+      // 版22: 企業法・監査論の回ごとの項目を対応表の順に並べ直す（足りない項目を足した後で）
+      if (doneVersion < 22) setSubjectTodos(prev => orderPerLectureTrainings(prev));
       setSettings(st => ({ ...st, cpaLectureRebuild: CPA_REBUILD_VERSION }));
       return;
     }
