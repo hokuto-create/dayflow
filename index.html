@@ -33,7 +33,7 @@
   // 公開中の index.html を取り直して版が違えば、版をクエリに付けて読み込み直す。
   // 起動時とアプリに戻ってきたとき（visibilitychange）だけ確認し、編集の途中では再読み込みしない。
   // クラウド同期の送信待ち（window.__dayflowPushPending）があるときは、変更が消えないよう見送る。
-  const APP_VERSION = '20261130-1';
+  const APP_VERSION = '20261215-1';
   async function checkUpdate() {
     try {
       if (window.__dayflowPushPending) return;
@@ -517,8 +517,10 @@ function planOneProblemPerDay(tasks, today) {
 }
 
 /* ── 赤チャート: 系統ローテーションの1日1題 ──
-   分野のつながりで3系統に分け、曜日ごとに系統を変えて1日1題ずつ例題を予定に入れる（日曜は予備日で入れない）。
-   ・月・木: 関数・解析 / 火・金: 図形 / 水・土: 離散・代数
+   分野のつながりで3系統に分け、毎日（日曜も）3系統から1題ずつ例題を予定に入れる。
+   ・関数・解析は例題が多いので、月・木だけ2題（週9題）。図形・離散・代数は毎日1題（週7題）
+     （2026-12-15 から。それまでは系統ごとに曜日を分けた1日1題＝月木: 関数・解析 / 火金: 図形 / 水土: 離散・代数）
+   ・系統ごとの1日の題数は perDay（日〜土の順）
    ・各系統の中は chapters の順（教材の章 → 例題番号順）に進む
    ・対象は「例題」だけ（演習問題・総合演習は入れない。練習は例題が◎になった2週間後に別枠で入る）。解いた問題は飛ばす
    ・解いた結果は間隔反復ラダー（✖️翌日→△3日後→○1週間後→◎）で復習が入る。復習は1日1題とは別枠
@@ -526,7 +528,7 @@ function planOneProblemPerDay(tasks, today) {
      （解かずに過ぎた日の問題や、一覧で解けた登録をした問題の分は、同じ系統の次の日へ順に詰める） */
 const RC_HORIZON_DAYS = 56; // 8週間先まで
 const RC_ROTATION = [
-  { key: "func", name: "関数・解析", weekdays: [1, 4], chapters: [
+  { key: "func", name: "関数・解析", perDay: [1, 2, 1, 1, 2, 1, 1], chapters: [
     ["rc_math1", 3], // Ⅰ 2次関数
     ["rc_math2", 4], // Ⅱ 三角関数
     ["rc_math2", 5], // Ⅱ 指数関数・対数関数
@@ -539,7 +541,7 @@ const RC_ROTATION = [
     ["rc_math3", 7], // Ⅲ 積分法
     ["rc_math3", 8], // Ⅲ 積分法の応用
   ] },
-  { key: "geo", name: "図形", weekdays: [2, 5], chapters: [
+  { key: "geo", name: "図形", perDay: [1, 1, 1, 1, 1, 1, 1], chapters: [
     ["rc_math1", 4], // Ⅰ 図形と計量
     ["rc_mathA", 3], // A 図形の性質
     ["rc_math2", 3], // Ⅱ 図形と方程式
@@ -548,7 +550,7 @@ const RC_ROTATION = [
     ["rc_math3", 1], // Ⅲ 複素数平面
     ["rc_math3", 2], // Ⅲ 式と曲線
   ] },
-  { key: "disc", name: "離散・代数", weekdays: [3, 6], chapters: [
+  { key: "disc", name: "離散・代数", perDay: [1, 1, 1, 1, 1, 1, 1], chapters: [
     ["rc_math1", 1], // Ⅰ 数と式
     ["rc_math1", 2], // Ⅰ 集合と命題
     ["rc_mathA", 1], // A 場合の数
@@ -581,8 +583,8 @@ function rcRotationOrder(subjectTodos) {
 }
 // 系統ローテーションの予定を計算する（純関数）。返り値 { adds, moves, removes }。
 // ・1日1題のタスクは rcPlan: true の印を付けて作る（これだけを動かす・消す）
-// ・その系統の曜日で、今日〜 horizon 日先の日に、未着手の例題を順に1題ずつ置く
-// ・同じ系統の1日1題を既に完了した日（今日・先の日）は埋まっている扱いで飛ばす
+// ・今日〜 horizon 日先の日に、未着手の例題を順に、その系統のその曜日の題数（perDay）まで置く
+// ・同じ系統の1日1題を既に完了した分（今日・先の日）は、その日の枠を使った扱いにする
 // 一度適用すると再実行しても変化が出ない（冪等）。
 function planRcRotation(tasks, subjectTodos, subjects, today, horizon = RC_HORIZON_DAYS) {
   const end = addDays(today, horizon);
@@ -591,7 +593,7 @@ function planRcRotation(tasks, subjectTodos, subjects, today, horizon = RC_HORIZ
   order.forEach(({ sys, todos }) => todos.forEach(td => sysOf.set(td.id, sys.key)));
   const openTask = new Map(); // todoId -> 未完了の1日1題タスク
   const removes = [];
-  const usedBy = new Map(order.map(({ sys }) => [sys.key, new Set()]));
+  const usedBy = new Map(order.map(({ sys }) => [sys.key, new Map()])); // 日付 -> 完了した題数
   const extraFixed = new Set(); // 「もう1問」で今日に足した例題（その日のまま動かさない）
   tasks.forEach(t => {
     if (!t.rcPlan) return;
@@ -601,7 +603,7 @@ function planRcRotation(tasks, subjectTodos, subjects, today, horizon = RC_HORIZ
     }
     if (t.done) {
       const k = sysOf.get(t.subjectTodoId);
-      if (k && t.date >= today) usedBy.get(k).add(t.date);
+      if (k && t.date >= today) { const u = usedBy.get(k); u.set(t.date, (u.get(t.date) || 0) + 1); }
       return;
     }
     if (openTask.has(t.subjectTodoId)) removes.push(t.id); // 同じ例題の重複は1つに
@@ -612,13 +614,14 @@ function planRcRotation(tasks, subjectTodos, subjects, today, horizon = RC_HORIZ
   const adds = [], moves = [];
   const assigned = new Set();
   order.forEach(({ sys, todos }) => {
-    const wd = new Set(sys.weekdays);
     const used = usedBy.get(sys.key);
-    let d = today;
+    let d = today, filled = used.get(today) || 0;
     const nextSlot = () => {
-      while (d <= end && (!wd.has(parseLocalDate(d).getDay()) || used.has(d))) d = addDays(d, 1);
+      while (d <= end && filled >= (sys.perDay[parseLocalDate(d).getDay()] || 0)) {
+        d = addDays(d, 1); filled = used.get(d) || 0;
+      }
       if (d > end) return null;
-      const slot = d; d = addDays(d, 1); return slot;
+      filled++; return d;
     };
     for (const td of todos) {
       if (!isRcPending(td) || extraFixed.has(td.id)) continue;
@@ -705,7 +708,7 @@ function canAddRcExtra(task, tasks, subjectTodos, today) {
 
 /* ── 赤チャート: 練習の未消化分を日曜に1題ずつ ──
    練習は例題が◎になった2週間後に入る（rcPracticeFor）が、それより前に◎になっていた例題
-   （記録のみモードで1発で解けた問題など）には練習が付いていない。その分は日曜（予備日）に1日1題ずつ入れる。
+   （記録のみモードで1発で解けた問題など）には練習が付いていない。その分は日曜に1日1題ずつ入れる（例題の1日1題とは別枠）。
    ・◎で練習の無い例題には練習TODOを作る（予定は日曜の割り当てで入れる）
    ・未着手の練習で、予定が1つも無いものを、日曜に1題ずつ順に置く（今日〜 RC_HORIZON_DAYS 日先）
    ・並びは系統を順番に回す（関数・解析 → 図形 → 離散・代数 → …）。各系統の中は例題を進める順
@@ -9305,7 +9308,7 @@ function SettingsModal({ settings, setSettings, onClose, onReset, syncEmail, set
             <span style={{ flex: 1 }}>
               <span style={{ fontSize: 12, color: C.text, fontWeight: 600 }}>1日1題にする</span>
               <span style={{ display: "block", fontSize: 10, color: C.textDim, marginTop: 1 }}>
-                系統ごとに曜日を分けて1日1題（月木=関数・解析、火金=図形、水土=離散・代数、日曜は予備日）。まだ解いていない例題を8週間先まで自動で入れ、解けなかった問題は復習（翌日→3日後→1週間後）が、◎になった例題には2週間後に練習が別に入ります。それまでに解いた例題の練習は日曜に1題ずつ入ります。
+                毎日3系統（関数・解析／図形／離散・代数）から1題ずつ（関数・解析は月・木だけ2題）。まだ解いていない例題を8週間先まで自動で入れ、解けなかった問題は復習（翌日→3日後→1週間後）が、◎になった例題には2週間後に練習が別に入ります。それまでに解いた例題の練習は日曜に1題ずつ入ります。
               </span>
             </span>
           </button>
@@ -10039,8 +10042,8 @@ function App() {
     });
   }, [syncEmail, syncStatus]);
 
-  // 1日1題（赤チャート・系統ローテーション）: 月木=関数・解析 / 火金=図形 / 水土=離散・代数 で、
-  // 今日から8週間先まで未着手の例題を1日1題ずつ予定に入れ、解いた・過ぎた分を詰め直す。
+  // 1日1題（赤チャート・系統ローテーション）: 毎日3系統から1題ずつ（関数・解析は月木だけ2題）、
+  // 今日から8週間先まで未着手の例題を予定に入れ、解いた・過ぎた分を詰め直す。
   // データが変わるたびに走るが、調整済みなら変化が出ないので setTasks は呼ばれない。
   const oneProblemPerDay = settings.oneProblemPerDay ?? true;
   useEffect(() => {
