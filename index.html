@@ -33,7 +33,7 @@
   // 公開中の index.html を取り直して版が違えば、版をクエリに付けて読み込み直す。
   // 起動時とアプリに戻ってきたとき（visibilitychange）だけ確認し、編集の途中では再読み込みしない。
   // クラウド同期の送信待ち（window.__dayflowPushPending）があるときは、変更が消えないよう見送る。
-  const APP_VERSION = '20261215-1';
+  const APP_VERSION = '20261224-1';
   async function checkUpdate() {
     try {
       if (window.__dayflowPushPending) return;
@@ -287,33 +287,7 @@ function nthActiveDay(startStr, weekdays, k) {
   return d;
 }
 
-/* ── 大幅遅延リカバリー (major-delay recovery) ── */
-// 期限切れ（過去日付・未完了）タスクの集計。today は 'YYYY-MM-DD'。
-// subjectId を渡すとその科目のタスクだけを集計する（科目別リカバリー用）。
-function computeDelayStats(tasks, today, subjectId) {
-  const overdue = tasks.filter(t => !t.done && t.date < today && (!subjectId || t.subjectId === subjectId));
-  const perSubjectHours = {};
-  let totalHours = 0, maxDaysLate = 0, reviewCount = 0;
-  overdue.forEach(t => {
-    const h = t.duration || 1;
-    totalHours += h;
-    if (t.subjectId) perSubjectHours[t.subjectId] = (perSubjectHours[t.subjectId] || 0) + h;
-    const late = Math.floor((new Date(today) - new Date(t.date)) / 86400000);
-    if (late > maxDaysLate) maxDaysLate = late;
-    if (t.isReview) reviewCount++;
-  });
-  return { count: overdue.length, reviewCount, planCount: overdue.length - reviewCount, totalHours, maxDaysLate, perSubjectHours };
-}
-
-// 「大幅な遅れ」の判定。合計時間のしきい値は設定で変更でき、
-// 件数・最大遅れ日数は固定のフォールバックとして常に効く。
-function isMajorDelay(stats, settings) {
-  return stats.totalHours >= (settings.recoveryThresholdHours ?? 6)
-    || stats.count >= 10
-    || stats.maxDaysLate >= 7;
-}
-
-// 単位列 [{..., dur}] を貪欲に日へ詰める（自動分配とリカバリーで共用）。
+// 単位列 [{..., dur}] を貪欲に日へ詰める（自動分配で使う）。
 // mode 'deadline': start〜deadline の有効曜日へ均等配分。
 // mode 'hours'  : 1日 hoursPerDay 時間まで詰めて日を進める（終了日は成り行き）。
 // 返り値は各 unit に date を付けたもの。
@@ -343,53 +317,8 @@ function packUnitsOntoDays(units, { mode, start, deadline, hoursPerDay, weekdays
   return placements;
 }
 
-// リカバリープランの計算（純関数・state変更なし）。
-// 対象: 期限切れの未完了タスク（復習は includeReviews、赤チャートの練習は includePractice のとき）＋
-//       includeFuture なら明日以降の教材プランタスク。今日の分・完了済みは動かさない。
-//       先の練習予定は例題◎から2週間空ける間隔反復なので、期限切れでない限り動かさない。
-// 並び: 期限切れ復習（古い順）→ 期限切れ練習（古い順）→ 期限切れその他（古い順）→ 先の予定（現在の順）。
-// opts.subjectId を指定するとその科目のタスクだけを対象にする（他科目の予定は動かさない）。
-// opts: { mode, start, deadline, hoursPerDay, weekdays:Set, includeReviews, includePractice, includeFuture, subjectId? }
-function buildRecoveryPlan(tasks, opts) {
-  const today = todayStr();
-  const byDate = (a, b) => a.date < b.date ? -1 : a.date > b.date ? 1 : (a.hour ?? 99) - (b.hour ?? 99);
-  const inScope = (t) => !opts.subjectId || t.subjectId === opts.subjectId;
-  const overdue = tasks.filter(t => !t.done && t.date < today && inScope(t)
-    && (opts.includeReviews || !t.isReview)
-    && (opts.includePractice || !t.isPractice));
-  const future = opts.includeFuture
-    ? tasks.filter(t => !t.done && !t.isPractice && !t.isReview && t.date > today && !!t.subjectTodoId && inScope(t))
-    : [];
-  const ordered = [
-    ...overdue.filter(t => t.isReview).sort(byDate),
-    ...overdue.filter(t => !t.isReview && t.isPractice).sort(byDate),
-    ...overdue.filter(t => !t.isReview && !t.isPractice).sort(byDate),
-    ...future.sort(byDate),
-  ];
-  const units = ordered.map(t => ({ taskId: t.id, dur: t.duration || 1 }));
-  const totalHours = units.reduce((s, u) => s + u.dur, 0);
-  const placements = packUnitsOntoDays(units, opts);
-  const moves = placements.map(p => ({ taskId: p.taskId, newDate: p.date }));
-  const lastDate = placements.length ? placements[placements.length - 1].date : null;
-  const dayCount = new Set(placements.map(p => p.date)).size;
-  const avgPerDay = dayCount ? totalHours / dayCount : 0;
-  // 期限モードで1日あたりが現実的なペース(hoursPerDay)を超えるなら「間に合わない」。
-  // そのペースで詰め直した場合の終了日と超過日数も出す（延期提案用）。
-  let unreachable = false, overrunDays = 0, realisticLast = null;
-  if (opts.mode === "deadline" && placements.length > 0 && (opts.hoursPerDay || 0) > 0
-      && avgPerDay > opts.hoursPerDay + 1e-9) {
-    unreachable = true;
-    const alt = packUnitsOntoDays(units, { ...opts, mode: "hours" });
-    realisticLast = alt.length ? alt[alt.length - 1].date : null;
-    if (realisticLast && opts.deadline) {
-      overrunDays = Math.max(0, Math.round((new Date(realisticLast) - new Date(opts.deadline)) / 86400000));
-    }
-  }
-  return { moves, unitCount: units.length, totalHours, dayCount, avgPerDay, lastDate, unreachable, overrunDays, realisticLast };
-}
-
 // 再配置したユニットの月次・週次マーカーを新しい日付へ張り替える
-// （自動分配とリカバリーで共用）。placements: [{ todoId, subjectId, date }]。
+// （自動分配・講義の予定で使う）。placements: [{ todoId, subjectId, date }]。
 // 対象ユニットの古いマーカーは消してから重複なしで入れ直し、対象外はそのまま残す。
 function resyncPlanMarkers(placements, setMonthlyPlans, setWeeklyPlans) {
   if (placements.length === 0) return;
@@ -813,15 +742,10 @@ function migrateRcToRotation(subjectTodos) {
    ・done: 受講済みの回数（先頭から。日程表でピンクに塗った回）
    ・jitsu: 「実」の回の番号（番号の枠を1つ使う。例: 8→実→10 なら 9）
    ・extra: 番号の後ろに続く回（財計入門の「補講」など）
-   ・dl: 受講期限 [[この回まで, 期限日], ...]（オレンジ線=11月末、緑線=12月末。財計は期限を設けない）
-   ・daily: true の科目は日曜を除き1日1コマずつ、未受講の回を順番に予定へ入れる
-     （weekdays があればその曜日だけ。0=日〜6=土。dateOverrides は日付ごとの例外: true=受ける / false=受けない）
-     （startFrom があればその日から。財理・監査論は12月から受け始める）
-   ・fillOnJitsu: startFrom より前は、他の科目が「実」（実力テスト）の日にだけ1コマ受ける
-     （監査論: 11月は他科目の実力テストの日に受ける。実力テスト1回につき1コマ） */
-const CPA_NOV = "2026-11-30", CPA_DEC = "2026-12-31";
+   予定は全科目あわせて1日 N コマ（設定の「1日のコマ数」。最初は3）で、日曜は入れない。財計を先に終わらせる
+   （planCpaLectures。版23から。それまでの科目ごとの1日1コマ・曜日・開始日の決まりと、受講期限はやめた） */
 const CPA_LECTURE_SUBJECTS = [
-  { id: "s_calc", name: "財計", color: "#d14545", daily: true, sections: [
+  { id: "s_calc", name: "財計", color: "#d14545", sections: [
     { title: "入門", count: 6, jitsu: [6], extra: ["補講"], done: 7 },
     { title: "基礎マスターⅠ", count: 19, jitsu: [9, 19], done: 1 },
     { title: "基礎マスターⅡ", count: 16, jitsu: [9, 16] },
@@ -830,31 +754,31 @@ const CPA_LECTURE_SUBJECTS = [
     { title: "上級講義", count: 9 },
     { title: "Web補講", count: 3 },
   ] },
-  { id: "s_theory", name: "財理", color: "#3a9d6e", daily: true, startFrom: "2026-12-01", sections: [
-    { title: "入門", count: 14, dl: [[14, CPA_DEC]] },
-    { title: "上級講義", count: 23, dl: [[7, CPA_DEC]] },
+  { id: "s_theory", name: "財理", color: "#3a9d6e", sections: [
+    { title: "入門", count: 14 },
+    { title: "上級講義", count: 23 },
   ] },
-  { id: "s_mgmt", name: "管理会計", color: "#d4a528", daily: true, sections: [
-    { title: "入門", count: 9, jitsu: [9], done: 1, dl: [[9, CPA_NOV]] },
-    { title: "基礎マスター", count: 22, jitsu: [8, 15, 22], dl: [[8, CPA_NOV], [22, CPA_DEC]] },
-    { title: "上級講義", count: 11, dl: [[11, CPA_DEC]] },
-    { title: "Web補講", count: 3, dl: [[3, CPA_DEC]] },
+  { id: "s_mgmt", name: "管理会計", color: "#d4a528", sections: [
+    { title: "入門", count: 9, jitsu: [9], done: 1 },
+    { title: "基礎マスター", count: 22, jitsu: [8, 15, 22] },
+    { title: "上級講義", count: 11 },
+    { title: "Web補講", count: 3 },
   ] },
-  // 企業法は2日に1コマ（月水金）。11/9の週は例外で、金曜（11/13）でなく土曜（11/14）に1コマ受ける。
-  { id: "s_law", name: "企業法", color: "#4a8ed1", daily: true, weekdays: [1, 3, 5],
-    dateOverrides: { "2026-11-13": false, "2026-11-14": true }, sections: [
-    { title: "入門基礎マスター", count: 20 }, // 受講期限は設けない（版20で外した）
+  { id: "s_law", name: "企業法", color: "#4a8ed1", sections: [
+    { title: "入門基礎マスター", count: 20 },
   ] },
-  { id: "s_audit", name: "監査論", color: "#3aa0d8", daily: true, startFrom: "2026-12-01", fillOnJitsu: true, sections: [
-    { title: "入門", count: 5, dl: [[5, CPA_NOV]] },
-    { title: "上級講義", count: 20, dl: [[20, CPA_DEC]] },
+  { id: "s_audit", name: "監査論", color: "#3aa0d8", sections: [
+    { title: "入門", count: 5 },
+    { title: "上級講義", count: 20 },
   ] },
 ];
 const CPA_LECTURE_MINUTES = 180;
 // 作り直しの版。内容を変えたら上げる（未実行・旧版の端末で一度だけ作り直しが走る）。
 // 版3→4 は講義の開始日の変更だけなので、版3の端末は作り直さず講義の予定だけ並べ直す。
 // 版4→5 は財理の上級講義に第23回を足すだけなので、作り直さず足りない回を追加して予定に入れる。
-const CPA_REBUILD_VERSION = 22;
+const CPA_REBUILD_VERSION = 23;
+// 版22→23 は講義の予定の入れ方を、全科目あわせて1日 N コマ（日曜なし・財計を先に）に変える（並べ直しは planCpaLectures が毎回行う）。
+//   講義TODOの受講期限を外し、試験日が去年の日付（2026-05-23）になっていたら 2027-05-23 に直す。
 // 版21→22 は企業法・監査論の「web確認問題」を「短答要点問題集」に改め（名前だけ。解いた結果・復習ラダーはそのまま）、
 //   監査論の講義の回ごとに確認問題集（授業の直後）・短答問題集（翌日）を足す（足りない項目だけを追加。受講済みの回は予定にも入れる）。
 // 版20→21 は監査論の講義の回ごとに web確認問題（授業の直後）を足す（足りない項目だけを追加。受講済みの回は今日の予定にも入れる）。
@@ -887,11 +811,10 @@ function missingCpaLectureTodos(todos) {
     let add = 0;
     for (let n = 1; n <= sec.count; n++) {
       if (kids.some(t => new RegExp(`^第${n}回`).test(t.text))) continue;
-      const dl = ((sec.dl || []).find(([upTo]) => n <= upTo) || [])[1] || null;
       out.push({ id: genId(), subjectId: subj.id, parentId: parent.id,
         text: (sec.jitsu || []).includes(n) ? `第${n}回 実` : `第${n}回`,
         minutes: CPA_LECTURE_MINUTES, status: "unwatched", done: false,
-        track: "video", isLecture: true, deadline: dl, createdAt: lastSeq + 0.001 * (++add) });
+        track: "video", isLecture: true, createdAt: lastSeq + 0.001 * (++add) });
     }
   }));
   return out;
@@ -914,10 +837,9 @@ function buildCpaLectureTodos() {
       (sec.extra || []).forEach(x => labels.push({ n: null, text: x }));
       labels.forEach((l, i) => {
         const done = i < (sec.done || 0);
-        const dl = l.n != null ? ((sec.dl || []).find(([upTo]) => l.n <= upTo) || [])[1] || null : null;
         out.push({ id: genId(), subjectId: subj.id, parentId: pid, text: l.text,
           minutes: CPA_LECTURE_MINUTES, status: done ? "done" : "unwatched", done,
-          track: "video", isLecture: true, deadline: dl, createdAt: ++seq });
+          track: "video", isLecture: true, createdAt: ++seq });
       });
     });
   });
@@ -1436,75 +1358,138 @@ function planMiniTestTasks(tasks, subjectTodos) {
   return { add, moves };
 }
 
-// その科目の講義を受ける日か（weekdays があればその曜日だけ、無ければ日曜以外。dateOverrides の日付は例外）
-function cpaLectureDayOk(subj, d) {
-  if (subj.dateOverrides && d in subj.dateOverrides) return subj.dateOverrides[d];
-  const dow = new Date(d + "T00:00:00").getDay();
-  return subj.weekdays ? subj.weekdays.includes(dow) : dow !== 0;
+/* ── 会計士の講義の予定（全科目あわせて1日 N コマ） ──
+   ・未受講の講義を、今日から日曜を除く毎日 N コマずつ並べる（N は設定の「1日のコマ数」。最初は3）
+   ・財計を先に終わらせる: N コマのうち cpaFocusSlots(N) コマ（3コマなら2コマ）を財計に回す
+   ・ほかの科目は残りのコマを、残りの回数の割合で分ける（並べ始めたときの残りの回数を分母にして、
+     いちばん進んでいない科目から。同じ日に同じ科目は2コマ入れない（ほかの科目が残っていないときを除く））。
+     どの科目もほぼ同じ頃に終わり、財計が終わったら N コマ全部をほかの科目に回す
+   ・今日は、今日もう受けた講義の分だけコマを減らす（受けた日は完了にした時刻で数える）
+   ・毎回今日から並べ直すので、受けられなかった講義は次の日に、後ろの講義ごとずれる（1日に積み上がらない） */
+const CPA_LECTURES_PER_DAY_DEFAULT = 3;
+const CPA_FOCUS_SUBJECT = "s_calc";            // 先に終わらせる科目（財計）
+const cpaFocusSlots = (n) => Math.ceil(n / 2);  // 1日のうち財計に回すコマ数
+function cpaLecturesPerDay(settings) {
+  const n = Math.round(Number((settings || {}).cpaLecturesPerDay));
+  return n >= 1 && n <= 9 ? n : CPA_LECTURES_PER_DAY_DEFAULT;
 }
-// d 以降で最初の講義を受ける日
-function nextCpaLectureDay(subj, d) {
-  let guard = 0;
-  while (!cpaLectureDayOk(subj, d) && guard++ < 14) d = addDays(d, 1);
-  return d;
-}
-// 未受講の講義の予定を、受講日の決まり（cpaLectureDayOk）に合わせて start から順に置き直す（純関数）。
-// 予定のidはそのまま（ミニテストなど講義に紐づく予定が付いてくる）。返り値: [{ taskId, subjectId, todoId, date }]
-function rescheduleCpaLectureTasks(tasks, subjectTodos, subjectId, start) {
-  const subj = CPA_LECTURE_SUBJECTS.find(x => x.id === subjectId);
-  if (!subj) return [];
-  const order = new Map(subjectTodos.map(t => [t.id, t.createdAt || 0]));
-  const pend = tasks.filter(t => t.isLecture && !t.done && t.subjectId === subjectId)
-    .sort((a, b) => (order.get(a.subjectTodoId) || 0) - (order.get(b.subjectTodoId) || 0));
-  let d = subj.startFrom && subj.startFrom > start ? subj.startFrom : start;
-  return pend.map(t => {
-    d = nextCpaLectureDay(subj, d);
-    const out = { taskId: t.id, subjectId, todoId: t.subjectTodoId, date: d };
-    d = addDays(d, 1);
-    return out;
+const cpaLectureDayOpen = (d) => parseLocalDate(d).getDay() !== 0; // 日曜は講義を入れない
+// 完了した日（完了にした時刻があればその日、無ければ予定の日）
+const taskDoneDate = (t) => t.doneAt ? localDateStr(new Date(t.doneAt)) : t.date;
+
+// 講義を日に並べる（純関数）。queues: 科目id → 講義（回の順）の配列。
+// opts: { start, perDay, base: 科目id → 並べ始めたときの残りの回数（無い科目は今の残り）, doneToday: { focus, other } }
+// 返り値: [{ item, subjectId, date }]（日付の順）。同じ入力なら同じ並びになる（並びが合っていれば動かさない）。
+function planCpaLectureSlots(queues, { start, perDay, base, doneToday }) {
+  const ids = CPA_LECTURE_SUBJECTS.map(s => s.id);
+  const pos = {}, rest = {}, denom = {};
+  ids.forEach(sid => {
+    pos[sid] = 0;
+    rest[sid] = (queues[sid] || []).length;
+    denom[sid] = Math.max(1, (base && base[sid]) || rest[sid]);
   });
+  const left = () => ids.reduce((s, sid) => s + rest[sid], 0);
+  const out = [];
+  const take = (sid, date) => { out.push({ item: queues[sid][pos[sid]++], subjectId: sid, date }); rest[sid]--; };
+  const focusQuota = Math.min(cpaFocusSlots(perDay), perDay);
+  let d = start, guard = 0;
+  while (left() > 0 && guard++ < 3660) {
+    if (cpaLectureDayOpen(d)) {
+      let capF = focusQuota, capO = perDay - focusQuota;
+      if (d === start && doneToday) {
+        // 今日はもう受けた分を引く
+        const df = doneToday.focus || 0, dO = doneToday.other || 0;
+        const total = Math.max(0, perDay - df - dO);
+        capF = Math.min(Math.max(0, capF - df), total);
+        capO = Math.min(Math.max(0, capO - dO), total - capF);
+      }
+      // 財計が残っていなければその分をほかの科目へ、ほかの科目が残っていなければ財計へ回す
+      const focusLeft = rest[CPA_FOCUS_SUBJECT] || 0, othersLeft = left() - focusLeft;
+      if (capF > focusLeft) { capO += capF - focusLeft; capF = focusLeft; }
+      if (capO > othersLeft) { capF = Math.min(focusLeft, capF + capO - othersLeft); capO = othersLeft; }
+      for (let i = 0; i < capF; i++) take(CPA_FOCUS_SUBJECT, d);
+      const used = new Set();
+      for (let i = 0; i < capO; i++) {
+        const cand = ids.filter(sid => sid !== CPA_FOCUS_SUBJECT && rest[sid] > 0);
+        const fresh = cand.filter(sid => !used.has(sid));
+        const pool = fresh.length ? fresh : cand;
+        if (!pool.length) break;
+        // 残りの割合が大きい（進んでいない）科目から。同じなら残りの多い方、それも同じなら前の科目
+        const pick = pool.reduce((a, b) => {
+          const ra = rest[a] / denom[a], rb = rest[b] / denom[b];
+          if (Math.abs(ra - rb) > 1e-9) return rb > ra ? b : a;
+          return rest[b] > rest[a] ? b : a;
+        });
+        used.add(pick);
+        take(pick, d);
+      }
+    }
+    d = addDays(d, 1);
+  }
+  return out;
 }
 
-// daily な科目の未受講の回を、start（科目に startFrom があれば遅い方）から
-// 受講日（日曜以外、weekdays があればその曜日）に1日1コマずつ順番に置く。
-// 返り値: 予定タスクの配列（科目ごとに独立して並べるので、同じ日に複数科目が並ぶ）。
-function scheduleCpaLectures(todos, start) {
-  const out = [];
-  CPA_LECTURE_SUBJECTS.filter(s => s.daily).forEach(subj => {
-    const parents = todos.filter(t => t.subjectId === subj.id && !t.parentId)
-      .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
-    let d = subj.startFrom && subj.startFrom > start ? subj.startFrom : start;
-    // 開始日より前の「他科目の実力テストの日」（先に並べた科目の予定から拾う。テスト1回につき1枠）
-    const jitsuDays = subj.fillOnJitsu
-      ? out.filter(t => / 実$/.test(t.title) && t.date >= start && t.date < d).map(t => t.date).sort()
-      : [];
-    parents.forEach(p => {
-      todos.filter(c => c.parentId === p.id && !c.done && c.isLecture)
-        .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0)).forEach(c => {
-        if (jitsuDays.length) {
-          const jd = jitsuDays.shift();
-          out.push({
-            id: genId(), date: jd, title: `${subj.name} ${p.text} ${c.text}`,
-            hour: null, duration: CPA_LECTURE_MINUTES / 60, priority: "medium",
-            actual: null, done: false, note: "", goalId: null,
-            kind: "study", subjectId: subj.id, subjectTodoId: c.id,
-            isLecture: true, originalDate: jd,
-          });
-          return;
-        }
-        d = nextCpaLectureDay(subj, d);
-        out.push({
-          id: genId(), date: d, title: `${subj.name} ${p.text} ${c.text}`,
-          hour: null, duration: CPA_LECTURE_MINUTES / 60, priority: "medium",
-          actual: null, done: false, note: "", goalId: null,
-          kind: "study", subjectId: subj.id, subjectTodoId: c.id,
-          isLecture: true, originalDate: d,
-        });
-        d = addDays(d, 1);
-      });
-    });
+// 未受講の講義の予定（isLecture のタスク）を、今日から1日 perDay コマで並べ直す（純関数）。
+// base: 並べ始めたときの残りの回数（科目id → 回数。settings.cpaLecturePlan.counts）。無ければ今の残りで分ける。
+// 返り値: { moves: [{ taskId, todoId, subjectId, date }], finish: 全部終わる見込みの日, finishBy: { 科目id: 日 },
+//          remaining: { 科目id: 残りの回数 }, total: 残りの回数の合計 }
+function planCpaLectures(tasks, subjectTodos, today, perDay, base) {
+  const todoById = new Map(subjectTodos.map(t => [t.id, t]));
+  const cpaIds = new Set(CPA_LECTURE_SUBJECTS.map(s => s.id));
+  const queues = {}, seen = new Set();
+  const doneToday = { focus: 0, other: 0 };
+  tasks.forEach(t => {
+    if (!t.isLecture || !cpaIds.has(t.subjectId)) return;
+    if (t.done) {
+      if (taskDoneDate(t) === today) doneToday[t.subjectId === CPA_FOCUS_SUBJECT ? "focus" : "other"]++;
+      return;
+    }
+    const todo = todoById.get(t.subjectTodoId);
+    if ((todo && todo.done) || seen.has(t.subjectTodoId)) return; // 受講済みの回・同じ回の2つ目は並べない
+    seen.add(t.subjectTodoId);
+    (queues[t.subjectId] = queues[t.subjectId] || []).push(t);
   });
-  return out;
+  const ord = (t) => (todoById.get(t.subjectTodoId) || {}).createdAt || 0;
+  Object.values(queues).forEach(q => q.sort((a, b) => ord(a) - ord(b) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)));
+  const slots = planCpaLectureSlots(queues, { start: today, perDay, base, doneToday });
+  const remaining = {};
+  Object.entries(queues).forEach(([sid, q]) => { remaining[sid] = q.length; });
+  const finishBy = {};
+  slots.forEach(s => { finishBy[s.subjectId] = s.date; });
+  const moves = slots.filter(s => s.item.date !== s.date)
+    .map(s => ({ taskId: s.item.id, todoId: s.item.subjectTodoId, subjectId: s.subjectId, date: s.date }));
+  return { moves, finish: slots.length ? slots[slots.length - 1].date : null, finishBy, remaining, total: slots.length };
+}
+
+// 講義が終わる見込み（今日ビュー・科目ビューに出す）。予定の並べ方と同じ計算で出す。
+// delay: 並べ始めたときの見込み（settings.cpaLecturePlan.finish）から何日ずれたか（＋は遅れ）
+function cpaLectureProjection(tasks, subjectTodos, settings) {
+  const perDay = cpaLecturesPerDay(settings);
+  const base = settings.cpaLecturePlan;
+  const baseOk = !!(base && base.perDay === perDay && base.counts);
+  const p = planCpaLectures(tasks, subjectTodos, todayStr(), perDay, baseOk ? base.counts : null);
+  const delay = baseOk && base.finish && p.finish
+    ? Math.round((parseLocalDate(p.finish) - parseLocalDate(base.finish)) / 86400000) : null;
+  return { ...p, perDay, delay, baseFinish: baseOk ? base.finish || null : null, baseFrom: baseOk ? base.from || null : null };
+}
+// 'YYYY-MM-DD' → '2/22(月)'
+const fmtMDW = (d) => { const o = parseLocalDate(d); return `${o.getMonth() + 1}/${o.getDate()}(${DAYS_JA[o.getDay()]})`; };
+
+// 作り直しのとき: 未受講の講義TODOの予定を、start から1日 perDay コマで作る。返り値: 予定タスクの配列
+function scheduleCpaLectures(todos, start, perDay) {
+  const names = new Map(CPA_LECTURE_SUBJECTS.map(s => [s.id, s.name]));
+  const parentText = new Map(todos.filter(t => !t.parentId).map(t => [t.id, t.text]));
+  const queues = {};
+  todos.filter(c => c.isLecture && !c.done && names.has(c.subjectId))
+    .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0))
+    .forEach(c => (queues[c.subjectId] = queues[c.subjectId] || []).push(c));
+  return planCpaLectureSlots(queues, { start, perDay, base: null, doneToday: null }).map(({ item: c, subjectId, date }) => ({
+    id: genId(), date, title: `${names.get(subjectId)} ${parentText.get(c.parentId) || ""} ${c.text}`,
+    hour: null, duration: CPA_LECTURE_MINUTES / 60, priority: "medium",
+    actual: null, done: false, note: "", goalId: null,
+    kind: "study", subjectId, subjectTodoId: c.id,
+    isLecture: true, originalDate: date,
+  }));
 }
 
 /* ── 講義の範囲（テキスト・単元・ページ・トレーニング） ──
@@ -3109,12 +3094,7 @@ function Nav({ view, setView, reviewPending }) {
 /* ══════════════════════════════════════════════════════
    DAY PLANNER VIEW
 ══════════════════════════════════════════════════════ */
-function DayView({ tasks, setTasks, selectedDate, setSelectedDate, goals, subjects, subjectTodos, setSubjectTodos, settings, delayStats, majorDelay, onOpenRecovery, recoveryUndoFresh, onUndoRecovery, reviews, setReviews }) {
-  // 大幅遅延バナーの科目チップ（遅れ時間の多い順）。タップでその科目だけのリカバリープランを開く。
-  const delaySubjChips = Object.entries((delayStats && delayStats.perSubjectHours) || {})
-    .map(([id, h]) => ({ subj: subjects.find(s => s.id === id), h }))
-    .filter(x => x.subj)
-    .sort((a, b) => b.h - a.h);
+function DayView({ tasks, setTasks, selectedDate, setSelectedDate, goals, subjects, subjectTodos, setSubjectTodos, settings, reviews, setReviews, onOpenSettings }) {
   const [showForm, setShowForm] = useState(false);
   const [form, setForm] = useState({ title: "", date: selectedDate, hour: 9, duration: 1, priority: "medium", note: "", goalId: "", kind: "study" });
   const [editId, setEditId] = useState(null);
@@ -3631,55 +3611,43 @@ function DayView({ tasks, setTasks, selectedDate, setSelectedDate, goals, subjec
         );
       })()}
 
-      {/* 大幅遅延バナー: 遅れがしきい値を超えたらリカバリープランへの導線を出す */}
-      {selectedDate === todayStr() && majorDelay && (
-        <div style={{ ...card(), marginBottom: 12, padding: 12, background: C.red + "18", borderColor: C.red }}>
-          <div style={{ fontSize: 12, fontWeight: 700, color: C.red, marginBottom: 8 }}>
-            🚨 大幅な遅れが発生しています — 未完了 {delayStats.count}件・計{delayStats.totalHours.toFixed(1)}h（最大{delayStats.maxDaysLate}日遅れ）
-          </div>
-          <div style={{ display: "flex", gap: 8 }}>
-            <button onClick={() => onOpenRecovery(null)}
-              style={{ ...btn(true, C.red, { flex: 1, fontSize: 12, padding: "8px" }) }}>
-              🛟 リカバリープランを作る
-            </button>
-            {recoveryUndoFresh && (
-              <button onClick={onUndoRecovery}
-                style={{ ...btn(false, C.textMid, { fontSize: 12, padding: "8px 10px", whiteSpace: "nowrap" }) }}>
-                ↩ 元に戻す
-              </button>
-            )}
-          </div>
-          {/* 科目ごとに作る: チップをタップするとその科目だけのプランを開く */}
-          {delaySubjChips.length > 0 && (
-            <div style={{ marginTop: 8 }}>
-              <div style={{ fontSize: 10, color: C.textMid, marginBottom: 4 }}>科目ごとに作る</div>
-              <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
-                {delaySubjChips.map(({ subj, h }) => (
-                  <button key={subj.id} onClick={() => onOpenRecovery(subj.id)} style={{
-                    fontSize: 10, fontWeight: 700, fontFamily: font, cursor: "pointer", color: subj.color,
-                    border: `1px solid ${subj.color}60`, background: subj.color + "14",
-                    borderRadius: 10, padding: "3px 8px", whiteSpace: "nowrap",
-                  }}>🛟 {subj.name} {h.toFixed(1)}h</button>
-                ))}
-              </div>
+      {/* 会計士の講義が終わる見込み（今日だけ。全科目あわせて1日 N コマで並べたときの日） */}
+      {selectedDate === todayStr() && (() => {
+        const pj = cpaLectureProjection(tasks, subjectTodos, settings);
+        if (!pj.total) return null;
+        const d = pj.delay;
+        const delayTxt = d == null ? null : d > 0 ? `はじめの見込みより${d}日おくれ` : d < 0 ? `はじめの見込みより${-d}日早い` : "はじめの見込みどおり";
+        const delayColor = d == null ? C.textDim : d > 0 ? C.red : C.green;
+        const rows = CPA_LECTURE_SUBJECTS.filter(s => pj.remaining[s.id] > 0).map(s => {
+          const sj = subjects.find(x => x.id === s.id);
+          return { id: s.id, name: sj ? sj.name : s.name, color: sj ? sj.color : s.color, n: pj.remaining[s.id], date: pj.finishBy[s.id] };
+        });
+        return (
+          <div style={{ ...card(), marginBottom: 12, padding: 12 }}>
+            <div style={{ display: "flex", alignItems: "baseline", gap: 8, flexWrap: "wrap" }}>
+              <div style={{ fontSize: 11, fontWeight: 700, color: C.textMid }}>🎓 講義が終わる見込み</div>
+              <div style={{ fontSize: 18, fontWeight: 800, color: C.text }}>{fmtMDW(pj.finish)}</div>
+              {delayTxt && <div style={{ fontSize: 11, fontWeight: 700, color: delayColor }}>{delayTxt}</div>}
             </div>
-          )}
-        </div>
-      )}
-
-      {/* リカバリー適用後のUndo導線（バナーが消えても24時間は戻せる） */}
-      {selectedDate === todayStr() && !majorDelay && recoveryUndoFresh && (
-        <div style={{
-          ...card(), marginBottom: 12, padding: "8px 12px",
-          display: "flex", alignItems: "center", gap: 8,
-        }}>
-          <span style={{ fontSize: 11, color: C.textMid, flex: 1 }}>✓ リカバリープラン適用済み</span>
-          <button onClick={onUndoRecovery}
-            style={{ ...btn(false, C.textMid, { fontSize: 10, padding: "4px 10px", whiteSpace: "nowrap" }) }}>
-            ↩ 元に戻す
-          </button>
-        </div>
-      )}
+            <div style={{ fontSize: 11, color: C.textMid, marginTop: 2, display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+              <span>残り {pj.total}コマ・全科目あわせて1日{pj.perDay}コマ（日曜なし・財計を先に）</span>
+              {onOpenSettings && (
+                <button onClick={onOpenSettings} style={{ ...btn(false, C.textMid, { fontSize: 10, padding: "2px 8px" }) }}>コマ数を変える</button>
+              )}
+            </div>
+            <div style={{ display: "flex", flexWrap: "wrap", gap: "4px 12px", marginTop: 8 }}>
+              {rows.map(r => (
+                <div key={r.id} style={{ fontSize: 12, color: C.text, display: "flex", alignItems: "center", gap: 4, whiteSpace: "nowrap" }}>
+                  <span style={{ width: 8, height: 8, borderRadius: 4, background: r.color, display: "inline-block" }} />
+                  <span style={{ fontWeight: 700 }}>{r.name}</span>
+                  <span>{fmtMDW(r.date)}</span>
+                  <span style={{ fontSize: 10, color: C.textDim }}>残り{r.n}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Overdue reviews from previous days */}
       {(() => {
@@ -3699,7 +3667,7 @@ function DayView({ tasks, setTasks, selectedDate, setSelectedDate, goals, subjec
                 すべて今日に繰り越す
               </button>
             </div>
-            {!majorDelay && overdueReviews.slice(0, 5).map(t => {
+            {overdueReviews.slice(0, 5).map(t => {
               const subjData = t.subjectId && subjects.find(s => s.id === t.subjectId);
               const daysLate = Math.floor((new Date(today) - new Date(t.date)) / 86400000);
               return (
@@ -3727,9 +3695,9 @@ function DayView({ tasks, setTasks, selectedDate, setSelectedDate, goals, subjec
                 </div>
               );
             })}
-            {overdueReviews.length > (majorDelay ? 0 : 5) && (
+            {overdueReviews.length > 5 && (
               <div onClick={() => setShowAllOverdueReviews(true)} style={{ fontSize: 10, color: C.accent, textAlign: "center", marginTop: 4, cursor: "pointer", fontWeight: 600 }}>
-                {majorDelay ? `${overdueReviews.length}件を表示 →` : `他 ${overdueReviews.length - 5} 件を表示 →`}
+                {`他 ${overdueReviews.length - 5} 件を表示 →`}
               </div>
             )}
           </div>
@@ -3896,7 +3864,7 @@ function DayView({ tasks, setTasks, selectedDate, setSelectedDate, goals, subjec
                 すべて今日に繰り越す
               </button>
             </div>
-            {!majorDelay && overdueTasks.slice(0, 5).map(t => {
+            {overdueTasks.slice(0, 5).map(t => {
               const subjData = t.subjectId && subjects.find(s => s.id === t.subjectId);
               const daysLate = Math.floor((new Date(today) - new Date(t.date)) / 86400000);
               return (
@@ -3924,9 +3892,9 @@ function DayView({ tasks, setTasks, selectedDate, setSelectedDate, goals, subjec
                 </div>
               );
             })}
-            {overdueTasks.length > (majorDelay ? 0 : 5) && (
+            {overdueTasks.length > 5 && (
               <div onClick={() => setShowAllOverdue(true)} style={{ fontSize: 10, color: C.accent, textAlign: "center", marginTop: 4, cursor: "pointer", fontWeight: 600 }}>
-                {majorDelay ? `${overdueTasks.length}件を表示 →` : `他 ${overdueTasks.length - 5} 件を表示 →`}
+                {`他 ${overdueTasks.length - 5} 件を表示 →`}
               </div>
             )}
           </div>
@@ -5575,7 +5543,7 @@ function ChildAdder({ onAdd, onBulkAdd, subjectColor, parentText, materialMode, 
   );
 }
 
-function SubjectsView({ subjects, setSubjects, subjectTodos, setSubjectTodos, monthlyPlans, setMonthlyPlans, weeklyPlans, setWeeklyPlans, tasks, setTasks, selectedDate, goals, subjectCategories, setSubjectCategories, settings, onOpenRecovery }) {
+function SubjectsView({ subjects, setSubjects, subjectTodos, setSubjectTodos, monthlyPlans, setMonthlyPlans, weeklyPlans, setWeeklyPlans, tasks, setTasks, selectedDate, goals, subjectCategories, setSubjectCategories, settings }) {
   const autoMode = (settings?.scheduleMode ?? "auto") === "auto";
   const chunkBoundary = settings?.chunkBoundary ?? true;
   // Categories: persisted list, plus any from existing subjects
@@ -6156,8 +6124,6 @@ function SubjectsView({ subjects, setSubjects, subjectTodos, setSubjectTodos, mo
   };
 
   const activeSubjectData = subjects.find(s => s.id === activeSubject);
-  // この科目の期限切れ（過去日付・未完了）タスク。あれば科目別リカバリーの導線を出す。
-  const subjectDelay = activeSubject ? computeDelayStats(tasks, todayStr(), activeSubject) : null;
   const STATUS_ORDER = { unwatched: 0, reviewing: 1, done: 2 };
 
   // Material mode: when category is not "CPA勉強", use textbook-oriented labels
@@ -6509,16 +6475,21 @@ function SubjectsView({ subjects, setSubjects, subjectTodos, setSubjectTodos, mo
                       <span style={{ color: C.textDim }}>/ 全 {fmtH(totalMin)}</span>
                     </div>
                   )}
+                  {/* 会計士の科目: 講義が終わる見込み（全科目あわせて1日 N コマで並べたときの日） */}
+                  {CPA_LECTURE_SUBJECTS.some(s => s.id === activeSubjectData.id) && (() => {
+                    const pj = cpaLectureProjection(tasks, subjectTodos, settings);
+                    const n = pj.remaining[activeSubjectData.id] || 0;
+                    if (!n) return null;
+                    return (
+                      <div style={{ fontSize: 11, color: C.textMid, marginTop: 4 }}>
+                        🎓 講義 残り{n}回・終わる見込み <span style={{ color: activeSubjectData.color, fontWeight: 700 }}>{fmtMDW(pj.finishBy[activeSubjectData.id])}</span>
+                        <span style={{ color: C.textDim }}>（全科目 {fmtMDW(pj.finish)}）</span>
+                      </div>
+                    );
+                  })()}
                 </div>
               )}
             </div>
-            {editSubjectId !== activeSubjectData.id && subjectDelay && subjectDelay.count > 0 && onOpenRecovery && (
-              <button onClick={() => onOpenRecovery(activeSubjectData.id)}
-                title={`遅れ ${subjectDelay.count}件・計${subjectDelay.totalHours.toFixed(1)}h`}
-                style={{ ...btn(true, C.red, { fontSize: 11, padding: "4px 9px", whiteSpace: "nowrap" }) }}>
-                🛟 遅れ{subjectDelay.count}件
-              </button>
-            )}
             {editSubjectId !== activeSubjectData.id && (
               <button onClick={() => {
                 if (confirmDelete === activeSubjectData.id) deleteSubject(activeSubjectData.id);
@@ -8891,266 +8862,8 @@ function GoalsView({ goals, setGoals, subjects }) {
 /* ══════════════════════════════════════════════════════
    SETTINGS MODAL
 ══════════════════════════════════════════════════════ */
-/* ══════════════════════════════════════════════════════
-   RECOVERY MODAL（大幅遅延のリカバリープラン）
-══════════════════════════════════════════════════════ */
-function RecoveryModal({ tasks, setTasks, subjects, goals, settings, monthlyPlans, weeklyPlans, setMonthlyPlans, setWeeklyPlans, delayStats: allDelayStats, initialSubjectId, setRecoveryUndo, onClose }) {
-  const today = todayStr();
-  // 対象科目（null = 全科目）。科目ビューや科目チップから開いたときは初期選択される。
-  const [subjectId, setSubjectId] = useState(initialSubjectId || null);
-  const delayStats = subjectId ? computeDelayStats(tasks, today, subjectId) : allDelayStats;
-  const scopedSubject = subjectId ? subjects.find(s => s.id === subjectId) : null;
-  const themeColor = scopedSubject ? scopedSubject.color : C.red;
-  // 直近14日の完了実績から「現実的な1日あたり時間」を導出（振り返りのペース計算と同じ考え方）。
-  const paceDefault = (() => {
-    const last14 = Array.from({ length: 14 }, (_, i) => addDays(today, -i));
-    const doneMin = tasks
-      .filter(t => last14.includes(t.date) && t.done && t.kind !== "other")
-      .reduce((s, t) => s + (t.duration || 0) * 60, 0);
-    return Math.max(1, Math.round((doneMin / 14 / 60) * 4) / 4);
-  })();
-  const defaultDeadline = (settings.examDate && settings.examDate > today)
-    ? settings.examDate
-    : ((goals || []).filter(g => g.deadline && g.deadline > today).map(g => g.deadline).sort()[0] || addDays(today, 30));
-
-  const [mode, setMode] = useState("deadline");
-  const [start, setStart] = useState(addDays(today, 1));
-  const [deadline, setDeadline] = useState(defaultDeadline);
-  const [hoursPerDay, setHoursPerDay] = useState(String(paceDefault));
-  const [weekdays, setWeekdays] = useState([0, 1, 2, 3, 4, 5, 6]);
-  const [includeReviews, setIncludeReviews] = useState(true);
-  const [includePractice, setIncludePractice] = useState(true);
-  const [includeFuture, setIncludeFuture] = useState(true);
-  // 期限切れの練習（赤チャート）があるときだけ練習の切り替えを出す。
-  const overduePracticeCount = tasks.filter(t => t.isPractice && !t.done && t.date < today
-    && (!subjectId || t.subjectId === subjectId)).length;
-  const [confirmApply, setConfirmApply] = useState(false);
-
-  const plan = buildRecoveryPlan(tasks, {
-    mode, start, deadline,
-    hoursPerDay: parseFloat(hoursPerDay) || 0,
-    weekdays: new Set(weekdays),
-    includeReviews, includePractice, includeFuture, subjectId,
-  });
-  const fmtMD = (d) => { const o = new Date(d + "T00:00:00"); return `${o.getMonth() + 1}/${o.getDate()}(${DAYS_JA[o.getDay()]})`; };
-  // 科目セレクタ: 遅れのある科目（時間降順）＋ 初期選択された科目は遅れがなくても表示。
-  const subjChips = Object.entries(allDelayStats.perSubjectHours || {})
-    .map(([id, h]) => ({ subj: subjects.find(s => s.id === id), h }))
-    .filter(x => x.subj)
-    .sort((a, b) => b.h - a.h);
-  if (initialSubjectId && !subjChips.some(x => x.subj.id === initialSubjectId)) {
-    const subj = subjects.find(s => s.id === initialSubjectId);
-    if (subj) subjChips.unshift({ subj, h: 0 });
-  }
-
-  const applyRecovery = () => {
-    if (plan.moves.length === 0) return;
-    if (!confirmApply) {
-      setConfirmApply(true);
-      setTimeout(() => setConfirmApply(false), 3000);
-      return;
-    }
-    // 適用前スナップショット（1段階Undo・24時間有効）。
-    setRecoveryUndo({ at: Date.now(), tasks, monthlyPlans, weeklyPlans });
-    const moveMap = new Map(plan.moves.map(m => [m.taskId, m.newDate]));
-    setTasks(ts => ts.map(t => moveMap.has(t.id)
-      ? { ...t, date: moveMap.get(t.id), hour: null, originalDate: t.originalDate || t.date, carriedOver: t.date < today ? true : t.carriedOver }
-      : t));
-    const moved = tasks.filter(t => moveMap.has(t.id) && t.subjectTodoId);
-    resyncPlanMarkers(
-      moved.map(t => ({ todoId: t.subjectTodoId, subjectId: t.subjectId, date: moveMap.get(t.id) })),
-      setMonthlyPlans, setWeeklyPlans,
-    );
-    onClose();
-  };
-
-  const checkRow = (on, toggle, icon, title, desc) => (
-    <button onClick={toggle} style={{
-      display: "flex", alignItems: "center", gap: 10, width: "100%",
-      background: on ? themeColor + "10" : "transparent",
-      border: `1px solid ${on ? themeColor + "80" : C.border}`,
-      borderRadius: 8, padding: "9px 10px", cursor: "pointer",
-      fontFamily: font, textAlign: "left",
-    }}>
-      <span style={{
-        width: 20, height: 20, borderRadius: 5, flexShrink: 0,
-        display: "flex", alignItems: "center", justifyContent: "center",
-        border: `2px solid ${on ? themeColor : C.border}`,
-        background: on ? themeColor : "transparent",
-        color: "#fff", fontSize: 13, fontWeight: 700,
-      }}>{on ? "✓" : ""}</span>
-      <span style={{ minWidth: 0 }}>
-        <span style={{ fontSize: 13, color: C.text, fontWeight: 600 }}>{icon} {title}</span>
-        <span style={{ display: "block", fontSize: 11, color: C.textMid, marginTop: 1 }}>{desc}</span>
-      </span>
-    </button>
-  );
-
-  return (
-    <div style={{
-      position: "fixed", inset: 0, background: "#0008", zIndex: 100,
-      display: "flex", alignItems: "center", justifyContent: "center", padding: 20,
-    }} onClick={onClose}>
-      <div style={{ ...card({ maxWidth: 420, width: "100%", maxHeight: "88vh", display: "flex", flexDirection: "column" }) }} onClick={e => e.stopPropagation()}>
-        <div style={{ fontFamily: serif, fontSize: 17, color: C.text, marginBottom: 2 }}>
-          🛟 リカバリープラン
-          {scopedSubject && <span style={{ fontSize: 13, color: scopedSubject.color, marginLeft: 8 }}>{scopedSubject.name}</span>}
-        </div>
-        <div style={{ fontSize: 12, color: delayStats.count > 0 ? C.red : C.textMid, marginBottom: 12 }}>
-          {delayStats.count > 0
-            ? <>{scopedSubject ? "この科目の" : ""}遅れ {delayStats.count}件 ・ 計{delayStats.totalHours.toFixed(1)}h ・ 最大{delayStats.maxDaysLate}日遅れ</>
-            : <>{scopedSubject ? "この科目に" : ""}期限切れのタスクはありません</>}
-        </div>
-
-        <div style={{ overflowY: "auto", display: "flex", flexDirection: "column", gap: 14 }}>
-          {/* 対象科目セレクタ: 全科目まとめて / 科目ごと */}
-          {subjChips.length > 0 && (
-            <div>
-              <div style={{ fontSize: 12, color: C.textMid, marginBottom: 6 }}>対象科目</div>
-              <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
-                <button onClick={() => setSubjectId(null)} style={{
-                  fontSize: 10, fontWeight: 700, fontFamily: font, cursor: "pointer",
-                  color: subjectId === null ? "#fff" : C.textMid,
-                  border: `1px solid ${subjectId === null ? C.red : C.border}`,
-                  background: subjectId === null ? C.red : C.surfaceUp,
-                  borderRadius: 10, padding: "4px 9px", whiteSpace: "nowrap",
-                }}>すべて {allDelayStats.totalHours.toFixed(1)}h</button>
-                {subjChips.map(({ subj, h }) => {
-                  const on = subjectId === subj.id;
-                  return (
-                    <button key={subj.id} onClick={() => setSubjectId(subj.id)} style={{
-                      fontSize: 10, fontWeight: 700, fontFamily: font, cursor: "pointer",
-                      color: on ? "#fff" : subj.color,
-                      border: `1px solid ${on ? subj.color : subj.color + "60"}`,
-                      background: on ? subj.color : subj.color + "14",
-                      borderRadius: 10, padding: "4px 9px", whiteSpace: "nowrap",
-                    }}>{subj.name} {h.toFixed(1)}h</button>
-                  );
-                })}
-              </div>
-              {scopedSubject && (
-                <div style={{ fontSize: 11, color: C.textMid, marginTop: 6 }}>
-                  {scopedSubject.name}のタスクだけを並べ直します。他の科目の予定は動きません。
-                </div>
-              )}
-            </div>
-          )}
-
-          {/* Mode toggle */}
-          <div style={{ display: "flex", gap: 6 }}>
-            <button onClick={() => setMode("deadline")}
-              style={{ ...btn(mode === "deadline", themeColor, { flex: 1, fontSize: 12, padding: "8px" }) }}>
-              📅 期限までに
-            </button>
-            <button onClick={() => setMode("hours")}
-              style={{ ...btn(mode === "hours", themeColor, { flex: 1, fontSize: 12, padding: "8px" }) }}>
-              ⏱ 1日あたり
-            </button>
-          </div>
-
-          {/* Start date */}
-          <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, color: C.textMid }}>
-            <span style={{ width: 64 }}>開始日</span>
-            <input type="date" value={start} min={today}
-              onChange={e => e.target.value && setStart(e.target.value)}
-              style={{ ...input({ flex: 1, fontSize: 13, padding: "7px 10px" }) }} />
-          </label>
-
-          {mode === "deadline" ? (
-            <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, color: C.textMid }}>
-              <span style={{ width: 64 }}>期限</span>
-              <input type="date" value={deadline} min={start}
-                onChange={e => e.target.value && setDeadline(e.target.value)}
-                style={{ ...input({ flex: 1, fontSize: 13, padding: "7px 10px" }) }} />
-            </label>
-          ) : (
-            <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, color: C.textMid }}>
-              <span style={{ width: 64 }}>1日あたり</span>
-              <input type="number" min="0.25" step="0.25" value={hoursPerDay}
-                onChange={e => setHoursPerDay(e.target.value)}
-                style={{ ...input({ width: 90, fontSize: 13, padding: "7px 10px" }) }} />
-              <span style={{ fontSize: 12 }}>時間</span>
-            </label>
-          )}
-
-          {checkRow(includeReviews, () => setIncludeReviews(v => !v), "🔁", "復習も再配置する",
-            "期限切れの復習タスクもプランに含める")}
-          {overduePracticeCount > 0 && checkRow(includePractice, () => setIncludePractice(v => !v), "📝", "練習も再配置する",
-            `期限切れの練習${overduePracticeCount}件もプランに含める（先の練習予定は動かさない）`)}
-          {checkRow(includeFuture, () => setIncludeFuture(v => !v), "📚", "先の予定も並べ直す",
-            "明日以降の教材プランも遅れ分の後ろへ詰め直す")}
-
-          {/* Weekday selector */}
-          <div>
-            <div style={{ fontSize: 12, color: C.textMid, marginBottom: 6 }}>使う曜日</div>
-            <div style={{ display: "flex", gap: 4 }}>
-              {DAYS_JA.map((dn, i) => {
-                const on = weekdays.includes(i);
-                return (
-                  <button key={i} onClick={() => setWeekdays(ws =>
-                    ws.includes(i) ? ws.filter(x => x !== i) : [...ws, i]
-                  )} style={{
-                    flex: 1, padding: "7px 0", borderRadius: 6,
-                    background: on ? themeColor : C.surfaceUp,
-                    border: `1px solid ${on ? themeColor : C.border}`,
-                    color: on ? "#fff" : (i === 0 ? C.red : i === 6 ? C.blue : C.textMid),
-                    fontFamily: font, fontSize: 12, fontWeight: 700, cursor: "pointer",
-                  }}>{dn}</button>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* Preview */}
-          <div style={{ ...card({ background: C.surfaceUp, padding: 12, marginBottom: 0 }) }}>
-            {plan.moves.length === 0 ? (
-              <div style={{ fontSize: 12, color: C.red }}>
-                {plan.unitCount === 0
-                  ? (scopedSubject ? `${scopedSubject.name}に並べ直すタスクがありません` : "並べ直すタスクがありません")
-                  : "条件に合う日がありません（曜日・期限・開始日を確認してください）"}
-              </div>
-            ) : (
-              <div style={{ fontSize: 12, color: C.text, lineHeight: 1.7 }}>
-                <div><b>{plan.unitCount}</b> 件（計{plan.totalHours.toFixed(1)}h）を <b>{plan.dayCount}</b> 日に分配</div>
-                <div>1日平均 約 <b>{plan.avgPerDay.toFixed(1)}h</b> ・ 終了予定 <b>{plan.lastDate ? fmtMD(plan.lastDate) : "–"}</b></div>
-                {plan.unreachable && (
-                  <div style={{ color: C.red, marginTop: 6 }}>
-                    ⚠️ 最近のペース（1日{(parseFloat(hoursPerDay) || 0).toFixed(1)}h）ではこの期限に間に合いません
-                    {plan.realisticLast && <>（{plan.overrunDays}日超過・終了見込み {fmtMD(plan.realisticLast)}）</>}
-                    <div style={{ display: "flex", gap: 6, marginTop: 6 }}>
-                      {plan.realisticLast && (
-                        <button onClick={() => setDeadline(plan.realisticLast)}
-                          style={{ ...btn(false, C.red, { flex: 1, fontSize: 10, padding: "5px 6px" }) }}>
-                          期限を{fmtMD(plan.realisticLast)}に延ばす
-                        </button>
-                      )}
-                      <button onClick={() => setMode("hours")}
-                        style={{ ...btn(false, C.red, { flex: 1, fontSize: 10, padding: "5px 6px" }) }}>
-                        1日あたりで配分する
-                      </button>
-                    </div>
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-        </div>
-
-        <div style={{ display: "flex", gap: 8, marginTop: 14 }}>
-          <button onClick={onClose}
-            style={{ ...btn(false, C.textMid, { flex: 1, padding: "10px" }) }}>キャンセル</button>
-          <button onClick={applyRecovery} disabled={plan.moves.length === 0}
-            style={{ ...btn(true, confirmApply ? C.red : C.accent, { flex: 1.4, padding: "10px", opacity: plan.moves.length === 0 ? 0.5 : 1 }) }}>
-            {confirmApply ? "もう一度タップで適用" : `適用する（${plan.moves.length}件の日付を変更）`}
-          </button>
-        </div>
-      </div>
-    </div>
-  );
-}
-
 function SettingsModal({ settings, setSettings, onClose, onReset, syncEmail, setSyncEmail, syncStatus, lastSyncedAt, manualPull, syncError, onRetrySync }) {
-  const [local, setLocal] = useState({ dayStartHour: 5, dayEndHour: 26, examDate: "", examLabel: "短答", scheduleMode: "auto", chunkBoundary: true, recoveryThresholdHours: 6, oneProblemPerDay: true, ...settings });
+  const [local, setLocal] = useState({ dayStartHour: 5, dayEndHour: 26, examDate: "", examLabel: "短答", scheduleMode: "auto", chunkBoundary: true, oneProblemPerDay: true, ...settings });
   const [localEmail, setLocalEmail] = useState(syncEmail || "");
   const [confirmReset, setConfirmReset] = useState(false);
   const statusMap = {
@@ -9234,16 +8947,18 @@ function SettingsModal({ settings, setSettings, onClose, onReset, syncEmail, set
           </div>
         </div>
 
+        {/* 会計士の講義: 1日のコマ数（全科目あわせて） */}
         <div style={{ marginBottom: 14 }}>
-          <div style={{ fontSize: 12, color: C.textMid, marginBottom: 4 }}>遅れリカバリー警告のしきい値（時間）</div>
-          <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-            <input type="number" min="1" step="1" style={{ ...input(), width: 90, WebkitAppearance: "none", appearance: "none" }}
-              value={local.recoveryThresholdHours ?? 6}
-              onChange={e => setLocal(s => ({ ...s, recoveryThresholdHours: Math.max(1, +e.target.value || 6) }))} />
-            <span style={{ fontSize: 12, color: C.textMid }}>時間分たまったら警告</span>
-          </div>
+          <div style={{ fontSize: 12, color: C.textMid, marginBottom: 4 }}>会計士の講義（1日のコマ数）</div>
+          <select style={{ ...input(), width: "100%" }} value={cpaLecturesPerDay(local)}
+            onChange={e => setLocal(s => ({ ...s, cpaLecturesPerDay: +e.target.value }))}>
+            {[1, 2, 3, 4, 5, 6].map(n => (
+              <option key={n} value={n}>{n}コマ（1日 約{n * CPA_LECTURE_MINUTES / 60}時間）</option>
+            ))}
+          </select>
           <div style={{ fontSize: 10, color: C.textDim, marginTop: 4 }}>
-            期限切れの未完了タスクの合計がこの時間を超えると、今日ビューに🚨バナーが出ます
+            全科目あわせて1日のコマ数。日曜は入れません。財計に {cpaFocusSlots(cpaLecturesPerDay(local))}コマ、残りをほかの科目に回し、財計を先に終わらせます。
+            受けられなかった講義は、後ろの講義ごと次の日以降にずれます。
           </div>
         </div>
 
@@ -9340,6 +9055,8 @@ function SettingsModal({ settings, setSettings, onClose, onReset, syncEmail, set
    APP ROOT
 ══════════════════════════════════════════════════════ */
 const STORAGE_KEY = "dayflow_v1";
+// 前にあった「リカバリープラン」の元に戻す用の控え（予定をまるごと写したもの）は使わなくなったので消す
+try { localStorage.removeItem(`${STORAGE_KEY}_recoveryUndo`); } catch {}
 
 // ────────── Cloud sync (Supabase) ──────────
 const SUPA_URL = "https://bspylkvejufqinglwfga.supabase.co";
@@ -9521,18 +9238,13 @@ function App() {
   const [monthlyPlans, setMonthlyPlans] = usePersistedState("monthlyPlans", []);
   const [weeklyPlans, setWeeklyPlans] = usePersistedState("weeklyPlans", []);
   const [reviews, setReviews] = usePersistedState("reviews", {}); // 日付ごとの振り返り記録（完了フラグ含む）
-  const [settings, setSettings] = usePersistedState("settings", { dayStartHour: 5, dayEndHour: 26, examDate: "", examLabel: "短答", scheduleMode: "auto", chunkBoundary: true, recoveryThresholdHours: 6, oneProblemPerDay: true });
+  const [settings, setSettings] = usePersistedState("settings", { dayStartHour: 5, dayEndHour: 26, examDate: "", examLabel: "短答", scheduleMode: "auto", chunkBoundary: true, oneProblemPerDay: true });
   const [syncEmail, setSyncEmail] = usePersistedState("syncEmail", "");
   const [syncStatus, setSyncStatus] = useState("idle"); // idle | syncing | synced | error
   const [syncError, setSyncError] = useState("");       // 直近の失敗の理由（設定画面に表示）
   const [syncRetry, setSyncRetry] = useState(0);        // 失敗時の再試行のきっかけ
   const [lastSyncedAt, setLastSyncedAt] = useState(0);
   const [showSettings, setShowSettings] = useState(false);
-  // リカバリーモーダル: null=閉, { subjectId: null|科目ID }=開（科目IDありなら科目別プラン）
-  const [showRecovery, setShowRecovery] = useState(null);
-  const openRecovery = (subjectId) => setShowRecovery({ subjectId: subjectId || null });
-  // リカバリー適用前のスナップショット（1段階Undo・リロード後も保持）
-  const [recoveryUndo, setRecoveryUndo] = usePersistedState("recoveryUndo", null);
   const initialPulledRef = useRef(0);       // 初回取得を何回目まで開始したか（再試行の重複防止）
   const [pullDone, setPullDone] = useState(false); // 初回取得が終わったか（終わるまで送信しない）
   const lastPushedDataRef = useRef("");
@@ -9615,7 +9327,7 @@ function App() {
 
   // 会計士（CPA勉強）を講義の受講計画で作り直す（一度だけ。settings.cpaLectureRebuild に版を記録）。
   // ・CPA勉強の科目・TODO・未完了タスク・月次/週次マーカーを全て消す（完了済みタスクは振り返り用に残す）
-  // ・財計/財理/管理会計/企業法/監査論の講義TODOを入れ、財計・管理会計・企業法は日曜以外1日1コマで予定に入れる
+  // ・財計/財理/管理会計/企業法/監査論の講義TODOを入れ、全科目あわせて1日Nコマ（日曜なし・財計を先に）で予定に入れる
   // メール設定済みなら初回クラウド取得の完了後に実行する（他端末で実行済みならフラグが同期されて再実行しない）。
   // ※旧来の「例題タブへの移行」「例題・トレーニングの親を自動で作る」処理は、作り直しで不要になったので廃止。
   // 管理会計のトレーニング名を「計算 x-x-x」→「入門トレ / トレ x-x-x」に、企業法の「一問一答」→「web確認問題」に改める（既存データ用・冪等）。
@@ -9732,23 +9444,18 @@ function App() {
       if (!subj || t.title.startsWith(`復習: ${subj.name} `)) return t;
       return { ...t, title: `復習: ${subj.name} ${t.title.slice(4)}` };
     }));
-    // 版19: 企業法を月水金（11/9の週だけ金曜でなく土曜）に変えたので、未受講の企業法の講義の予定を今日から並べ直す
-    const rescheduleLaw = () => {
-      const moves = rescheduleCpaLectureTasks(tasks, subjectTodos, "s_law", todayStr());
-      const byId = new Map(moves.map(m => [m.taskId, m.date]));
-      const changed = moves.filter(m => (tasks.find(t => t.id === m.taskId) || {}).date !== m.date);
-      if (!changed.length) return;
-      setTasks(prev => prev.map(t => byId.has(t.id) && !t.done && t.date !== byId.get(t.id)
-        ? { ...t, date: byId.get(t.id), originalDate: byId.get(t.id) } : t));
-      resyncPlanMarkers(changed.map(m => ({ todoId: m.todoId, subjectId: m.subjectId, date: m.date })),
-        setMonthlyPlans, setWeeklyPlans);
-    };
-    // 版20: 企業法の講義の受講期限をなくす
-    const clearLawDeadlines = () => setSubjectTodos(prev => prev.some(t => t.subjectId === "s_law" && t.isLecture && t.deadline)
-      ? prev.map(t => t.subjectId === "s_law" && t.isLecture && t.deadline ? { ...t, deadline: null } : t) : prev);
+    // 版23: 講義TODOの受講期限を外す（全科目）
+    const clearCpaLectureDeadlines = () => setSubjectTodos(prev => prev.some(t => t.isLecture && t.deadline)
+      ? prev.map(t => t.isLecture && t.deadline ? { ...t, deadline: null } : t) : prev);
+    // 作り直しの版を記録する。版23: 試験日が去年の日付（2026-05-23）なら 2027-05-23 に直し、
+    // 使わなくなったリカバリーの設定（しきい値）を外す。
+    const markRebuilt = () => setSettings(st => {
+      const { recoveryThresholdHours, ...rest } = st;
+      return { ...rest, cpaLectureRebuild: CPA_REBUILD_VERSION,
+        ...(st.examDate === "2026-05-23" ? { examDate: "2027-05-23" } : {}) };
+    });
     if (doneVersion >= 5) {
-      if (doneVersion < 20) clearLawDeadlines();
-      if (doneVersion < 19) rescheduleLaw();
+      clearCpaLectureDeadlines();
       if (doneVersion < 18) addSubjectToLectureExReviews();
       if (doneVersion < 12) schedulePerLecture("s_law", CPA_LAW_PER_LECTURE);
       if (doneVersion < 21) schedulePerLecture("s_audit", CPA_AUDIT_PER_LECTURE);
@@ -9762,31 +9469,24 @@ function App() {
       fixMiniLinks();
       // 版22: 企業法・監査論の回ごとの項目を対応表の順に並べ直す（足りない項目を足した後で）
       if (doneVersion < 22) setSubjectTodos(prev => orderPerLectureTrainings(prev));
-      setSettings(st => ({ ...st, cpaLectureRebuild: CPA_REBUILD_VERSION }));
+      markRebuilt();
       return;
     }
     if (doneVersion === 4) {
-      // 作り直し済み（版4）: 足りない講義の回を足し、その科目の最後の講義の予定の翌日以降（日曜を除く）に置く
+      // 作り直し済み（版4）: 足りない講義の回を足す（予定は今日に置き、planCpaLectures が1日 N コマの並びに入れる）
+      clearCpaLectureDeadlines();
       const added = missingCpaLectureTodos(subjectTodos);
       if (added.length) {
-        const newTasks = [];
-        const lastDate = {};
-        tasks.filter(t => t.isLecture).forEach(t => { if (!lastDate[t.subjectId] || t.date > lastDate[t.subjectId]) lastDate[t.subjectId] = t.date; });
-        added.forEach(c => {
+        const newTasks = added.map(c => {
           const subj = CPA_LECTURE_SUBJECTS.find(x => x.id === c.subjectId);
           const sec = subjectTodos.find(t => t.id === c.parentId);
-          const floor = subj.startFrom && subj.startFrom > start ? subj.startFrom : start;
-          let d = lastDate[c.subjectId] ? addDays(lastDate[c.subjectId], 1) : floor;
-          if (d < floor) d = floor;
-          d = nextCpaLectureDay(subj, d);
-          lastDate[c.subjectId] = d;
-          newTasks.push({
-            id: genId(), date: d, title: `${subj.name} ${sec.text} ${c.text}`,
+          return {
+            id: genId(), date: start, title: `${subj.name} ${sec.text} ${c.text}`,
             hour: null, duration: CPA_LECTURE_MINUTES / 60, priority: "medium",
             actual: null, done: false, note: "", goalId: null,
             kind: "study", subjectId: c.subjectId, subjectTodoId: c.id,
-            isLecture: true, originalDate: d,
-          });
+            isLecture: true, originalDate: start,
+          };
         });
         setSubjectTodos(prev => [...prev, ...added.filter(a => !prev.some(t => t.parentId === a.parentId && t.text === a.text))]);
         setTasks(prev => [...prev, ...newTasks]);
@@ -9796,28 +9496,29 @@ function App() {
       addMissingTrainings();
       applyInitialResults();
       fixMiniLinks();
-      setSettings(st => ({ ...st, cpaLectureRebuild: CPA_REBUILD_VERSION }));
+      markRebuilt();
       return;
     }
     if (doneVersion === 3) {
       // 作り直し済み: 足りない講義の回を足し、未受講の講義の予定を開始日から並べ直す（受講済み・トレーニング・復習はそのまま）
+      clearCpaLectureDeadlines();
       const added = missingCpaLectureTodos(subjectTodos);
       if (added.length) setSubjectTodos(prev => [...prev, ...added.filter(a => !prev.some(t => t.parentId === a.parentId && t.text === a.text))]);
-      const moved = scheduleCpaLectures([...subjectTodos, ...added], start);
+      const moved = scheduleCpaLectures([...subjectTodos, ...added], start, cpaLecturesPerDay(settings));
       setTasks(prev => [...prev.filter(t => !(t.isLecture && !t.done)), ...moved]);
       resyncPlanMarkers(moved.map(t => ({ todoId: t.subjectTodoId, subjectId: t.subjectId, date: t.date })),
         setMonthlyPlans, setWeeklyPlans);
       addMissingTrainings();
       applyInitialResults();
       fixMiniLinks();
-      setSettings(st => ({ ...st, cpaLectureRebuild: CPA_REBUILD_VERSION }));
+      markRebuilt();
       return;
     }
     const oldCpaIds = new Set(subjects.filter(sb => (sb.category || "CPA勉強") === "CPA勉強").map(sb => sb.id));
     const cpaIds = new Set([...oldCpaIds, ...CPA_LECTURE_SUBJECTS.map(sb => sb.id)]);
     const lectureTodos = buildCpaLectureTodos();
     const newTodos = [...lectureTodos, ...buildCpaTrainingTodos(lectureTodos)];
-    const newTasks = scheduleCpaLectures(newTodos, start);
+    const newTasks = scheduleCpaLectures(newTodos, start, cpaLecturesPerDay(settings));
     // 初期状態で✖️（復習が必要）のトレーニングは、復習タスクも入れる（過ぎていれば今日）
     newTodos.filter(t => t.track === "training" && t.reviewDue).forEach(t => {
       const d = t.reviewDue < todayStr() ? todayStr() : t.reviewDue;
@@ -9843,7 +9544,7 @@ function App() {
     setWeeklyPlans(prev => prev.filter(p => !cpaIds.has(p.subjectId)));
     resyncPlanMarkers(newTasks.map(t => ({ todoId: t.subjectTodoId, subjectId: t.subjectId, date: t.date })),
       setMonthlyPlans, setWeeklyPlans);
-    setSettings(st => ({ ...st, cpaLectureRebuild: CPA_REBUILD_VERSION }));
+    markRebuilt();
   }, [syncEmail, syncStatus]);
 
   /* ── クラウド同期 ──
@@ -9999,18 +9700,6 @@ function App() {
     return hasTasks && !(reviews[t] && reviews[t].completedAt);
   })();
 
-  // 大幅遅延の検知（今日ビューのバナーとリカバリーモーダルで使用）
-  const delayStats = computeDelayStats(tasks, todayStr());
-  const majorDelay = isMajorDelay(delayStats, settings);
-  const recoveryUndoFresh = !!(recoveryUndo && Date.now() - recoveryUndo.at < 86400000);
-  const undoRecovery = () => {
-    if (!recoveryUndo) return;
-    setTasks(recoveryUndo.tasks);
-    setMonthlyPlans(recoveryUndo.monthlyPlans);
-    setWeeklyPlans(recoveryUndo.weeklyPlans);
-    setRecoveryUndo(null);
-  };
-
   // ミニテストを、未受講の講義の直前（同じ日）に置く。講義の日がずれたら合わせて動かす。
   // タスク・TODOが変わるたびに走るが、変更が無ければ setTasks は呼ばない（冪等）。
   useEffect(() => {
@@ -10024,6 +9713,34 @@ function App() {
         ...add.filter(a => !have.has(a.subjectTodoId))];
     });
   }, [tasks, subjectTodos, syncEmail, syncStatus]);
+
+  // 会計士の講義: 全科目あわせて1日 N コマ（日曜なし・財計を先に）で、今日から並べ直す（planCpaLectures）。
+  // 受けられなかった講義は、後ろの講義ごと次の日以降にずれる（ミニテストは上の処理が講義の日に合わせて動かす）。
+  // データが変わるたびに走るが、並びが合っていれば変化が出ないので setTasks は呼ばれない。
+  // settings.cpaLecturePlan に並べ始めたときの記録（1日のコマ数・日・科目ごとの残りの回数・終わる見込み）を持ち、
+  // 残りの回数をほかの科目の分け方の分母に、終わる見込みを「はじめの見込みから何日ずれたか」に使う。
+  // 1日のコマ数を変えたとき・講義の回が増えたときは、その日から記録し直す。
+  const cpaPerDay = cpaLecturesPerDay(settings);
+  const cpaPlanReady = (settings.cpaLectureRebuild || 0) >= CPA_REBUILD_VERSION;
+  useEffect(() => {
+    if (syncEmail && syncStatus !== "synced") return; // 初回pullの完了を待つ
+    if (!cpaPlanReady) return; // 作り直し（版の移行）が済んでから
+    // today は App の描画ごとの今日（1分ごとに描き直すので、開いたまま日付が変わっても並べ直す）
+    const base = settings.cpaLecturePlan;
+    const baseOk = !!(base && base.perDay === cpaPerDay && base.counts);
+    const plan = planCpaLectures(tasks, subjectTodos, today, cpaPerDay, baseOk ? base.counts : null);
+    if (plan.total > 0 && (!baseOk || Object.entries(plan.remaining).some(([sid, n]) => n > (base.counts[sid] || 0)))) {
+      setSettings(st => ({ ...st, cpaLecturePlan: { perDay: cpaPerDay, from: today,
+        finish: plan.finish, finishBy: plan.finishBy, counts: plan.remaining } }));
+      return; // 記録が入った次の回で並べる
+    }
+    if (!plan.moves.length) return;
+    const mv = new Map(plan.moves.map(m => [m.taskId, m.date]));
+    setTasks(ts => ts.map(t => mv.has(t.id) && !t.done && t.date !== mv.get(t.id)
+      ? { ...t, date: mv.get(t.id), hour: null, originalDate: mv.get(t.id) } : t));
+    resyncPlanMarkers(plan.moves.map(m => ({ todoId: m.todoId, subjectId: m.subjectId, date: m.date })),
+      setMonthlyPlans, setWeeklyPlans);
+  }, [tasks, subjectTodos, settings, cpaPerDay, cpaPlanReady, today, syncEmail, syncStatus]);
 
   // 赤チャート: 記録のみモードから系統ローテーションへ切り替える（一度だけ。TODOに rcRotated の印を付ける）。
   // 1発で解けた問題は◎で完了のまま、1発では解けなかった問題は未着手に戻して1日1題の予定に入れる。
@@ -10146,9 +9863,9 @@ function App() {
       {/* Views */}
       <div style={{ flex: 1 }}>{/* ページ全体（window）がスクロールするので、ここはスクロール領域にしない（右側パネルの sticky を効かせるため） */}
         {view === "day"    && <DayView tasks={tasks} setTasks={setTasks} selectedDate={selectedDate} setSelectedDate={setSelectedDate} goals={goals} subjects={subjects} subjectTodos={subjectTodos} setSubjectTodos={setSubjectTodos} settings={settings}
-          delayStats={delayStats} majorDelay={majorDelay} onOpenRecovery={openRecovery} recoveryUndoFresh={recoveryUndoFresh} onUndoRecovery={undoRecovery} reviews={reviews} setReviews={setReviews} />}
+          reviews={reviews} setReviews={setReviews} onOpenSettings={() => setShowSettings(true)} />}
         {view === "review" && <ReviewView tasks={tasks} setTasks={setTasks} selectedDate={selectedDate} setSelectedDate={setSelectedDate} setView={setView} subjects={subjects} subjectTodos={subjectTodos} settings={settings} goals={goals} reviews={reviews} setReviews={setReviews} />}
-        {view === "subjects" && <SubjectsView subjects={subjects} setSubjects={setSubjects} subjectTodos={subjectTodos} setSubjectTodos={setSubjectTodos} monthlyPlans={monthlyPlans} setMonthlyPlans={setMonthlyPlans} weeklyPlans={weeklyPlans} setWeeklyPlans={setWeeklyPlans} tasks={tasks} setTasks={setTasks} selectedDate={selectedDate} goals={goals} subjectCategories={subjectCategories} setSubjectCategories={setSubjectCategories} settings={settings} onOpenRecovery={openRecovery} />}
+        {view === "subjects" && <SubjectsView subjects={subjects} setSubjects={setSubjects} subjectTodos={subjectTodos} setSubjectTodos={setSubjectTodos} monthlyPlans={monthlyPlans} setMonthlyPlans={setMonthlyPlans} weeklyPlans={weeklyPlans} setWeeklyPlans={setWeeklyPlans} tasks={tasks} setTasks={setTasks} selectedDate={selectedDate} goals={goals} subjectCategories={subjectCategories} setSubjectCategories={setSubjectCategories} settings={settings} />}
         {view === "week"   && <WeekView tasks={tasks} setTasks={setTasks} selectedDate={selectedDate} setSelectedDate={setSelectedDate} weeklyPlans={weeklyPlans} setWeeklyPlans={setWeeklyPlans} subjects={subjects} subjectTodos={subjectTodos} setView={setView} settings={settings} />}
         {view === "month"  && <MonthView goals={goals} monthlyPlans={monthlyPlans} setMonthlyPlans={setMonthlyPlans} weeklyPlans={weeklyPlans} setWeeklyPlans={setWeeklyPlans} subjects={subjects} subjectTodos={subjectTodos} setView={setView} selectedDate={selectedDate} tasks={tasks} settings={settings} />}
         {view === "goals"  && <GoalsView goals={goals} setGoals={setGoals} subjects={subjects} />}
@@ -10157,9 +9874,6 @@ function App() {
       {showSettings && <SettingsModal settings={settings} setSettings={setSettings} onClose={() => setShowSettings(false)} onReset={resetAll}
         syncEmail={syncEmail} setSyncEmail={setSyncEmail} syncStatus={syncStatus} lastSyncedAt={lastSyncedAt} manualPull={manualPull}
         syncError={syncError} onRetrySync={() => setSyncRetry(n => n + 1)} />}
-      {showRecovery && <RecoveryModal tasks={tasks} setTasks={setTasks} subjects={subjects} goals={goals} settings={settings}
-        monthlyPlans={monthlyPlans} weeklyPlans={weeklyPlans} setMonthlyPlans={setMonthlyPlans} setWeeklyPlans={setWeeklyPlans}
-        delayStats={delayStats} initialSubjectId={showRecovery.subjectId} setRecoveryUndo={setRecoveryUndo} onClose={() => setShowRecovery(null)} />}
     </div>
   );
 }
