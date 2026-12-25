@@ -33,7 +33,7 @@
   // 公開中の index.html を取り直して版が違えば、版をクエリに付けて読み込み直す。
   // 起動時とアプリに戻ってきたとき（visibilitychange）だけ確認し、編集の途中では再読み込みしない。
   // クラウド同期の送信待ち（window.__dayflowPushPending）があるときは、変更が消えないよう見送る。
-  const APP_VERSION = '20261224-1';
+  const APP_VERSION = '20261225-1';
   async function checkUpdate() {
     try {
       if (window.__dayflowPushPending) return;
@@ -3091,6 +3091,17 @@ function Nav({ view, setView, reviewPending }) {
   );
 }
 
+// iPad のウインドウ表示（iPadOS 26 の小さいウインドウ・Slide Over）か。
+// ウインドウ表示では、ホーム画面アプリの中身の左上にウインドウのボタン（●●●）が重なって出る
+// （safe-area-inset には入らないので CSS だけでは避けられない）。
+// 表示の幅が画面の幅（縦・横どちらの向きとも）と違うとき、または iPad の全画面ではありえない狭さ（744px未満）のときをウインドウ表示とみなす。
+function isWindowedIPad() {
+  const ipad = /iPad/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+  if (!ipad) return false;
+  const w = window.innerWidth;
+  return w < 744 || (Math.abs(w - screen.width) > 1 && Math.abs(w - screen.height) > 1);
+}
+
 /* ══════════════════════════════════════════════════════
    DAY PLANNER VIEW
 ══════════════════════════════════════════════════════ */
@@ -3108,8 +3119,10 @@ function DayView({ tasks, setTasks, selectedDate, setSelectedDate, goals, subjec
   const focusOrderRef = useRef([]);
   // 画面が広いとき（900px以上）はタイムラインの右に講義の範囲パネルを出す
   const [wideLayout, setWideLayout] = useState(() => window.innerWidth >= 900);
+  // iPad のウインドウ表示か（1つ表示の見出しを、左上のウインドウのボタン（●●●）と重ならないよう右にずらすため）
+  const [windowedIPad, setWindowedIPad] = useState(isWindowedIPad);
   useEffect(() => {
-    const onResize = () => setWideLayout(window.innerWidth >= 900);
+    const onResize = () => { setWideLayout(window.innerWidth >= 900); setWindowedIPad(isWindowedIPad()); };
     window.addEventListener("resize", onResize);
     return () => window.removeEventListener("resize", onResize);
   }, []);
@@ -3543,7 +3556,8 @@ function DayView({ tasks, setTasks, selectedDate, setSelectedDate, goals, subjec
             borderLeft: `8px solid ${color}`, boxSizing: "border-box",
             padding: "calc(12px + env(safe-area-inset-top)) 16px calc(16px + env(safe-area-inset-bottom)) 16px" }}>
             <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-              <div style={{ flex: 1, fontSize: 13, color: C.textMid, fontWeight: 600 }}>
+              {/* iPad のウインドウ表示では、左上にウインドウのボタン（●●●。左端から約62px）が重なるので、その右から書く */}
+              <div style={{ flex: 1, fontSize: 13, color: C.textMid, fontWeight: 600, paddingLeft: windowedIPad ? 52 : 0 }}>
                 {selectedDate === todayStr() ? "今日" : selectedDate.slice(5).replace("-", "/")}のタスク{t ? ` ${idx + 1} / ${list.length}` : ""}
               </div>
               <button onClick={() => setFocusMode(false)} style={{ ...btn(false, C.textMid, { padding: "6px 12px", fontSize: 13 }) }}>✕ 閉じる</button>
