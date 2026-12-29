@@ -33,7 +33,7 @@
   // 公開中の index.html を取り直して版が違えば、版をクエリに付けて読み込み直す。
   // 起動時とアプリに戻ってきたとき（visibilitychange）だけ確認し、編集の途中では再読み込みしない。
   // クラウド同期の送信待ち（window.__dayflowPushPending）があるときは、変更が消えないよう見送る。
-  const APP_VERSION = '20261225-1';
+  const APP_VERSION = '20261229-1';
   async function checkUpdate() {
     try {
       if (window.__dayflowPushPending) return;
@@ -202,12 +202,22 @@ function srSet(level, base) {
 
 // Build a task title from a subject TODO. For non-CPA (material) subjects we
 // prepend the subject/textbook name, matching SubjectsView.taskTitleFor.
-function buildTaskTitle(todo, subjects) {
+// todos（任意）を渡すと、講義の受講後に登録した問題は「科目 区分 問題」にする（lectureExTitle）。
+function buildTaskTitle(todo, subjects, todos) {
   const subj = subjects.find(s => s.id === todo.subjectId);
   if (subj && subj.category && subj.category !== "CPA勉強") {
     return `${subj.name} ${todo.text}`;
   }
-  return todo.text;
+  return (todos && lectureExTitle(todo, todos, subjects)) || todo.text;
+}
+// 講義の受講後に登録した問題（例題タブ。fromLecture のあるもの）の予定のタイトル。登録したときの予定と同じ
+// 「科目 区分 問題」の形（「財計 基礎マスターⅠ 実力テスト① 問題2」）。科目一覧から結果を付けたときも同じ名前にする。
+// 当てはまらなければ null。
+function lectureExTitle(todo, todos, subjects) {
+  if (!todo || !todo.fromLecture || !todo.parentId) return null;
+  const subj = subjects.find(s => s.id === todo.subjectId);
+  const parent = todos.find(t => t.id === todo.parentId);
+  return subj && parent ? `${subj.name} ${parent.text} ${todo.text}` : null;
 }
 
 // スケジュール表示用にタイトルを短縮する。狭いカードでも例題番号まで読めるよう、
@@ -773,10 +783,27 @@ const CPA_LECTURE_SUBJECTS = [
   ] },
 ];
 const CPA_LECTURE_MINUTES = 180;
+// 「実」の回（講義TODOの名前が「第9回 実」の形）の実力テストの名前。TAC の問題冊子と同じく、区分の中で何回目かを付ける
+// （財計 基礎マスターⅠ の第9回→「実力テスト①」（冊子は「財務会計論基礎マスターⅠ 実力テスト①（第9回講義にて実施）」）、
+// 第19回→「実力テスト②」。区分に1回だけなら「実力テスト」）。実の回でなければ null。
+// 実力テストは1つの区分に2回以上あることがあるので、その回で登録した問題にはこの名前を付けて「実力テスト① 問題2」とし、
+// どの実力テストの問題か分かるようにする（版24）。
+function cpaJitsuLabel(subjectId, sectionTitle, lectureText) {
+  const m = /^第(\d+)回 実$/.exec(lectureText || "");
+  if (!m) return null;
+  const subj = CPA_LECTURE_SUBJECTS.find(s => s.id === subjectId);
+  const sec = subj && subj.sections.find(s => s.title === sectionTitle);
+  const list = (sec && sec.jitsu) || [];
+  const i = list.indexOf(Number(m[1]));
+  if (i < 0) return `実力テスト（第${m[1]}回）`;
+  return list.length > 1 ? `実力テスト${"①②③④⑤⑥⑦⑧⑨⑩"[i]}` : "実力テスト";
+}
 // 作り直しの版。内容を変えたら上げる（未実行・旧版の端末で一度だけ作り直しが走る）。
 // 版3→4 は講義の開始日の変更だけなので、版3の端末は作り直さず講義の予定だけ並べ直す。
 // 版4→5 は財理の上級講義に第23回を足すだけなので、作り直さず足りない回を追加して予定に入れる。
-const CPA_REBUILD_VERSION = 23;
+const CPA_REBUILD_VERSION = 24;
+// 版23→24 は実力テストの回（「第9回 実」など）で登録した問題に、どの実力テストか分かるよう名前を付ける（cpaJitsuLabel）
+//   （「問題2」→「実力テスト① 問題2」。例題タブのTODOの名前と、予定のタイトル「復習: 財計 基礎マスターⅠ 実力テスト① 問題2」）。
 // 版22→23 は講義の予定の入れ方を、全科目あわせて1日 N コマ（日曜なし・財計を先に）に変える（並べ直しは planCpaLectures が毎回行う）。
 //   講義TODOの受講期限を外し、試験日が去年の日付（2026-05-23）になっていたら 2027-05-23 に直す。
 // 版21→22 は企業法・監査論の「web確認問題」を「短答要点問題集」に改め（名前だけ。解いた結果・復習ラダーはそのまま）、
@@ -3360,9 +3387,18 @@ function DayView({ tasks, setTasks, selectedDate, setSelectedDate, goals, subjec
     setUnderstandingModal(task);
   };
 
+  // 講義の予定（task）が実力テストの回なら、その実力テストの名前（「実力テスト①」。cpaJitsuLabel）。違えば null。
+  const lectureJitsuLabel = (task) => {
+    const lec = task && subjectTodos.find(x => x.id === task.subjectTodoId);
+    const sec = lec && lec.parentId ? subjectTodos.find(x => x.id === lec.parentId) : null;
+    return lec && sec ? cpaJitsuLabel(task.subjectId, sec.text, lec.text) : null;
+  };
+
   // 講義で「復習した方がいい例題」を登録する（1行1題）。
   // 例題タブ（track:"example"）の、講義と同じ区分名の親（なければ作る）の子として追加し、
   // ✖️（翌日復習）から間隔反復ラダーに乗せる。翌日の復習タスクも入れる。
+  // 実力テストの回では、どの実力テストの問題か分かるよう名前を前に付ける（「問題2」→「実力テスト① 問題2」。
+  // 自分で「実力テスト…」と書いた行はそのまま）。
   const LECTURE_EX_MINUTES = 15; // 例題1題の復習時間の目安（分）
   const saveLectureExamples = () => {
     const task = lectureExModal;
@@ -3385,8 +3421,10 @@ function DayView({ tasks, setTasks, selectedDate, setSelectedDate, goals, subjec
     const lecLabel = lec ? lec.text : "";
     const subj = subjects.find(s => s.id === task.subjectId);
     const exPrefix = subj ? `${subj.name} ${secTitle}` : secTitle;
+    const jitsu = lectureJitsuLabel(task);
+    const exText = line => jitsu && !/^実力テスト/.test(line) ? `${jitsu} ${line}` : line;
     const exTodos = lines.map((line, i) => ({
-      id: genId(), subjectId: task.subjectId, parentId: parent.id, text: line,
+      id: genId(), subjectId: task.subjectId, parentId: parent.id, text: exText(line),
       minutes: LECTURE_EX_MINUTES, status: "reviewing", done: false, track: "example",
       understanding: 1, reviewDue: due, fromLecture: task.subjectTodoId || null,
       note: lecLabel ? `${secTitle} ${lecLabel}` : "", createdAt: Date.now() + i,
@@ -4486,10 +4524,12 @@ function DayView({ tasks, setTasks, selectedDate, setSelectedDate, goals, subjec
               </div>
             )}
             <div style={{ fontSize: 11, color: C.textMid, marginBottom: 6 }}>
-              復習した方がいい例題があれば1行に1題ずつ入力してください（例：例題12）。明日から復習に入ります。
+              {lectureJitsuLabel(lectureExModal)
+                ? `復習した方がいい問題があれば1行に1題ずつ入力してください（例：問題2）。「${lectureJitsuLabel(lectureExModal)} 問題2」の名前で登録し、明日から復習に入ります。`
+                : "復習した方がいい例題があれば1行に1題ずつ入力してください（例：例題12）。明日から復習に入ります。"}
             </div>
             <textarea value={lectureExText} onChange={e => setLectureExText(e.target.value)}
-              rows={4} placeholder={"例題3\n例題7 のれんの償却"} autoFocus
+              rows={4} placeholder={lectureJitsuLabel(lectureExModal) ? "問題2\n問題5" : "例題3\n例題7 のれんの償却"} autoFocus
               style={{ ...input({ width: "100%", boxSizing: "border-box", resize: "vertical", marginBottom: 12, fontFamily: font }) }} />
             <div style={{ display: "flex", gap: 8 }}>
               <button onClick={() => { setLectureExModal(null); setLectureExText(""); }}
@@ -5929,13 +5969,8 @@ function SubjectsView({ subjects, setSubjects, subjectTodos, setSubjectTodos, mo
   };
 
   // Build a task title: for non-CPA (material) subjects, prepend the subject (textbook) name
-  const taskTitleFor = (todo) => {
-    const subj = subjects.find(s => s.id === todo.subjectId);
-    if (subj && subj.category && subj.category !== "CPA勉強") {
-      return `${subj.name} ${todo.text}`;
-    }
-    return todo.text;
-  };
+  // 講義の受講後に登録した問題は、登録したときの予定と同じ「科目 区分 問題」にする（buildTaskTitle と同じ）
+  const taskTitleFor = (todo) => buildTaskTitle(todo, subjects, subjectTodos);
 
   const sendToToday = (todo) => {
     if (inToday(todo.id)) return;
@@ -8262,7 +8297,7 @@ function WeekView({ tasks, setTasks, selectedDate, setSelectedDate, weeklyPlans,
                       const totalMin = (todo.minutes || 0) + childMin;
                       const dur = totalMin ? Math.max(1/60, totalMin / 60) : 1;
                       setTasks(ts => [...ts, {
-                        id: genId(), date: d, title: buildTaskTitle(todo, subjects),
+                        id: genId(), date: d, title: buildTaskTitle(todo, subjects, subjectTodos),
                         hour: null, duration: dur, priority: "medium",
                         actual: null, done: false, note: "",
                         goalId: null, kind: "study", subjectId: todo.subjectId, subjectTodoId: todo.id,
@@ -8324,8 +8359,7 @@ function WeekView({ tasks, setTasks, selectedDate, setSelectedDate, weeklyPlans,
                           const childMin = subjectTodos.filter(c => c.parentId === t.id).reduce((s, c) => s + (c.minutes || 0), 0);
                           const totalMin = (t.minutes || 0) + childMin;
                           const dur = totalMin ? Math.max(1/60, totalMin / 60) : 1;
-                          const subj = subjects.find(s => s.id === t.subjectId);
-                          const title = (subj && subj.category && subj.category !== "CPA勉強") ? `${subj.name} ${t.text}` : t.text;
+                          const title = buildTaskTitle(t, subjects, subjectTodos);
                           newTasks.push({
                             id: genId(), date: d, title,
                             hour: null, duration: dur, priority: "mid",
@@ -9458,6 +9492,45 @@ function App() {
       if (!subj || t.title.startsWith(`復習: ${subj.name} `)) return t;
       return { ...t, title: `復習: ${subj.name} ${t.title.slice(4)}` };
     }));
+    // 版24: 実力テストの回で登録した問題に、どの実力テストか分かるよう名前を付ける（cpaJitsuLabel）。
+    //   例題タブのTODO「問題2」→「実力テスト① 問題2」、予定「復習: 財計 基礎マスターⅠ 問題2」→「復習: 財計 基礎マスターⅠ 実力テスト① 問題2」
+    //   （完了した予定も。科目一覧から結果を付けてできた「復習: 問題2」は「復習: 財計 基礎マスターⅠ 実力テスト① 問題2」にする）。
+    //   どの回で登録したかは fromLecture（講義TODO）で、講義TODOが無ければ登録したときのメモ（note「基礎マスターⅠ 第9回 実」）で決める。
+    const labelJitsuExamples = () => {
+      const fixes = new Map(); // 例題TODOの id → { from: 今の名前, to: 新しい名前, full: 「科目 区分 新しい名前」 }
+      subjectTodos.forEach(t => {
+        if (t.track !== "example" || !t.parentId || !t.text || /^実力テスト/.test(t.text)) return;
+        const lec = t.fromLecture ? subjectTodos.find(x => x.id === t.fromLecture) : null;
+        const lecSec = lec && lec.parentId ? subjectTodos.find(x => x.id === lec.parentId) : null;
+        const parent = subjectTodos.find(x => x.id === t.parentId);
+        let secTitle = lecSec ? lecSec.text : (parent ? parent.text : "");
+        let lecText = lec ? lec.text : "";
+        if (!lec) {
+          const m = /^(.+) (第\d+回 実)$/.exec(t.note || "");
+          if (m) { secTitle = m[1]; lecText = m[2]; }
+        }
+        const label = cpaJitsuLabel(t.subjectId, secTitle, lecText);
+        if (!label) return;
+        const subj = subjects.find(s => s.id === t.subjectId);
+        const to = `${label} ${t.text}`;
+        fixes.set(t.id, { from: t.text, to, full: subj && parent ? `${subj.name} ${parent.text} ${to}` : to });
+      });
+      if (!fixes.size) return;
+      setSubjectTodos(prev => prev.map(t => {
+        const f = fixes.get(t.id);
+        return f && t.text === f.from ? { ...t, text: f.to } : t;
+      }));
+      setTasks(prev => prev.map(t => {
+        const f = t.subjectTodoId && fixes.get(t.subjectTodoId);
+        if (!f || !t.title) return t;
+        const head = t.title.startsWith("復習: ") ? "復習: " : "";
+        const body = t.title.slice(head.length);
+        if (body.endsWith(f.to)) return t;
+        const nb = body === f.from ? f.full
+          : body.endsWith(` ${f.from}`) ? body.slice(0, -f.from.length) + f.to : null;
+        return nb ? { ...t, title: head + nb } : t;
+      }));
+    };
     // 版23: 講義TODOの受講期限を外す（全科目）
     const clearCpaLectureDeadlines = () => setSubjectTodos(prev => prev.some(t => t.isLecture && t.deadline)
       ? prev.map(t => t.isLecture && t.deadline ? { ...t, deadline: null } : t) : prev);
@@ -9471,6 +9544,7 @@ function App() {
     if (doneVersion >= 5) {
       clearCpaLectureDeadlines();
       if (doneVersion < 18) addSubjectToLectureExReviews();
+      if (doneVersion < 24) labelJitsuExamples();
       if (doneVersion < 12) schedulePerLecture("s_law", CPA_LAW_PER_LECTURE);
       if (doneVersion < 21) schedulePerLecture("s_audit", CPA_AUDIT_PER_LECTURE);
       // 版22: 監査論の確認問題集・短答問題集を足す（受講済みの回の分は、確認問題集は今日・今日受講した講義のすぐ後ろ、短答問題集は明日）
