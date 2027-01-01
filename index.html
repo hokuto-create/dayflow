@@ -33,7 +33,7 @@
   // 公開中の index.html を取り直して版が違えば、版をクエリに付けて読み込み直す。
   // 起動時とアプリに戻ってきたとき（visibilitychange）だけ確認し、編集の途中では再読み込みしない。
   // クラウド同期の送信待ち（window.__dayflowPushPending）があるときは、変更が消えないよう見送る。
-  const APP_VERSION = '20261229-2';
+  const APP_VERSION = '20270101-1';
   async function checkUpdate() {
     try {
       if (window.__dayflowPushPending) return;
@@ -1779,7 +1779,7 @@ function TodoMark({ level }) {
   return <span style={{ fontSize: 10, fontWeight: 700, color: M.color, background: M.color + "18",
     border: `1px solid ${M.color}60`, borderRadius: 4, padding: "0 4px", flexShrink: 0 }}>{M.mark}</span>;
 }
-function DayTodoPanel({ tasks, subjectTodos, subjects, date, onToggle }) {
+function DayTodoPanel({ tasks, subjectTodos, subjects, date, onToggle, inline }) {
   const dayTasks = tasks.filter(t => t.date === date);
   const byHour = (a, b) => (a.hour ?? 99) - (b.hour ?? 99);
   const lectures = dayTasks.filter(t => t.isLecture).sort(byHour);
@@ -1824,7 +1824,7 @@ function DayTodoPanel({ tasks, subjectTodos, subjects, date, onToggle }) {
     );
   };
   return (
-    <div data-panel="day-todo" style={{ ...card({ padding: 14 }), position: "sticky", top: 16, maxHeight: "calc(100vh - 32px)", overflowY: "auto" }}>
+    <div data-panel="day-todo" style={inline ? { ...card({ padding: 14 }), marginBottom: 12 } : { ...card({ padding: 14 }), position: "sticky", top: 16, maxHeight: "calc(100vh - 32px)", overflowY: "auto" }}>
       <div style={{ display: "flex", alignItems: "baseline", marginBottom: 4 }}>
         <div style={{ fontSize: 13, fontWeight: 700, color: C.accent, flex: 1 }}>📋 この日のTODO</div>
         {total > 0 && <div style={{ fontSize: 11, color: C.textMid }}>{doneCount}/{total} 完了</div>}
@@ -3127,6 +3127,10 @@ function DayView({ tasks, setTasks, selectedDate, setSelectedDate, goals, subjec
   const focusOrderRef = useRef([]);
   // 画面が広いとき（900px以上）はタイムラインの右に講義の範囲パネルを出す
   const [wideLayout, setWideLayout] = useState(() => window.innerWidth >= 900);
+  // 画面が狭いとき（右側のパネルが出ないとき）に、タイムラインの代わりに「この日のTODO」を出すか。その端末に保存する
+  const [todoView, setTodoViewState] = useState(() => { try { return localStorage.getItem("dayflow_todoView") === "1"; } catch { return false; } });
+  const setTodoView = (v) => { setTodoViewState(v); try { localStorage.setItem("dayflow_todoView", v ? "1" : "0"); } catch {} };
+  const todoOnly = !wideLayout && todoView;
   // iPad のウインドウ表示か（1つ表示の見出しを、左上のウインドウのボタン（●●●）と重ならないよう右にずらすため）
   const [windowedIPad, setWindowedIPad] = useState(isWindowedIPad);
   useEffect(() => {
@@ -3440,6 +3444,11 @@ function DayView({ tasks, setTasks, selectedDate, setSelectedDate, goals, subjec
     <button onClick={() => setFocusMode(true)} title="この日のタスクを1つずつ大きく表示する"
       style={{ ...btn(false, C.accent, { fontSize: 11, padding: "4px 10px", whiteSpace: "nowrap", color: C.accent, borderColor: C.accentSoft, flexShrink: 0 }) }}>◱ 1つ表示</button>
   );
+  // TODO表示の切り替え（画面が狭いときだけ。広いときは右側に常に出ている）。1つ表示のすぐ横に置く
+  const todoBtn = !wideLayout && (
+    <button onClick={() => setTodoView(!todoView)} title={todoView ? "タイムラインの表示に戻す" : "この日のTODO（講義の範囲・トレーニング・復習など）を表示する"}
+      style={{ ...btn(todoView, C.accent, { fontSize: 11, padding: "4px 10px", whiteSpace: "nowrap", flexShrink: 0, ...(todoView ? {} : { color: C.accent, borderColor: C.accentSoft }) }) }}>📋 TODO</button>
+  );
 
   return (
     <div style={{ display: "flex", justifyContent: "center", alignItems: "flex-start", gap: 16, padding: wideLayout ? "0 16px" : 0 }}>
@@ -3483,7 +3492,7 @@ function DayView({ tasks, setTasks, selectedDate, setSelectedDate, goals, subjec
         {/* 勉強開始の行が出ない日（今日以外で開始記録なし）だけ、ここに 1つ表示 を出す。出る日は勉強開始の行に置く（スワイプせずに押せるように） */}
         {!(selectedDate === todayStr() || (reviews && reviews[selectedDate] || {}).startedAt) && <>
           <div style={{ flex: 1 }} />
-          {focusBtn}
+          {focusBtn}{todoBtn}
         </>}
       </div>
 
@@ -3496,26 +3505,29 @@ function DayView({ tasks, setTasks, selectedDate, setSelectedDate, goals, subjec
         if (!startedAt && !isToday) return null;
         const hhmm = startedAt ? (() => { const d = new Date(startedAt); return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`; })() : "";
         return (
-          <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 12 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, rowGap: 6, marginBottom: 12, flexWrap: "wrap" }}>
             {startedAt ? <>
-              <span style={{ fontSize: 13, fontWeight: 700, color: C.green }}>▶ 勉強開始</span>
+              <span style={{ fontSize: 13, fontWeight: 700, color: C.green, whiteSpace: "nowrap" }}>▶ 勉強開始</span>
               <input type="time" value={hhmm}
                 onChange={e => e.target.value && setStartedAt(new Date(`${selectedDate}T${e.target.value}:00`).toISOString())}
                 style={{ fontSize: 13, padding: "3px 6px", border: `1px solid ${C.border}`, borderRadius: 6, background: C.surface, color: C.text }} />
               <div style={{ flex: 1 }} />
-              {focusBtn}
+              {focusBtn}{todoBtn}
               <button onClick={() => { if (confirm("開始時刻の記録を取り消しますか？")) setStartedAt(null); }}
-                style={{ ...btn(false, C.textMid, { fontSize: 11, padding: "4px 10px" }) }}>取り消す</button>
+                style={{ ...btn(false, C.textMid, { fontSize: 11, padding: "4px 10px", whiteSpace: "nowrap" }) }}>取り消す</button>
             </> : (
               <>
                 <button onClick={() => setStartedAt(new Date().toISOString())}
                   style={{ ...btn(true, C.green, { flex: 1, fontSize: 14, padding: "10px" }) }}>▶ 勉強開始</button>
-                {focusBtn}
+                {focusBtn}{todoBtn}
               </>
             )}
           </div>
         );
       })()}
+
+      {/* 画面が狭いときの TODO表示: タイムライン（と時刻未定のタスク）の代わりに、右側パネルと同じ「この日のTODO」を出す */}
+      {todoOnly && <DayTodoPanel tasks={tasks} subjectTodos={subjectTodos} subjects={subjects} date={selectedDate} onToggle={toggleDone} inline />}
 
       {/* 1つ表示: 画面いっぱいに今のタスクだけを出す。完了の確認モーダル（zIndex 100）はこの上に重なる */}
       {focusMode && (() => {
@@ -4085,7 +4097,7 @@ function DayView({ tasks, setTasks, selectedDate, setSelectedDate, goals, subjec
       })()}
 
       {/* Unscheduled tasks */}
-      {unscheduledTasks.length > 0 && (() => {
+      {!todoOnly && unscheduledTasks.length > 0 && (() => {
         const subjectIds = [...new Set(unscheduledTasks.map(t => t.subjectId).filter(Boolean))];
         const availableSubjects = subjectIds.map(id => subjects.find(s => s.id === id)).filter(Boolean);
         const noSubjCount = unscheduledTasks.filter(t => !t.subjectId).length;
@@ -4180,8 +4192,8 @@ function DayView({ tasks, setTasks, selectedDate, setSelectedDate, goals, subjec
         );
       })()}
 
-      {/* Timeline */}
-      <div style={{ ...card(), marginBottom: 12, padding: 0, overflow: "hidden", position: "relative" }}>
+      {/* Timeline（TODO表示のときは隠す。スクロール位置などの仕組みはそのまま残すため、消さずに display: none） */}
+      <div style={{ ...card(), marginBottom: 12, padding: 0, overflow: "hidden", position: "relative", display: todoOnly ? "none" : undefined }}>
         {/* Hour grid */}
         {hours.map(h => {
           // hour slot h is occupied if any task overlaps with [h, h+1)
@@ -4313,6 +4325,7 @@ function DayView({ tasks, setTasks, selectedDate, setSelectedDate, goals, subjec
         setEditId(null);
       }} style={{
         ...btn(showForm, C.accent, { width: "100%", padding: "10px", fontSize: 14 }),
+        display: todoOnly ? "none" : undefined,
       }}>
         {showForm ? "✕ 閉じる" : "+ タスクを追加"}
       </button>
